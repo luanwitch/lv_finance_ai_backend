@@ -70,6 +70,29 @@ O envio usa uma camada única (`accounts/email_service.py`):
 - `FRONTEND_URL` em produção deve ser `https://lv-finance-ia.vercel.app`
   para que os links de verificação/reset apontem para o frontend real.
 
+### Modo de teste temporário (conta Resend sem domínio verificado)
+
+Enquanto o Resend estiver no modo de teste (só envia para o e-mail da conta)
+e não houver domínio verificado, o envio é limitado ao endereço da própria
+conta. Para testar o fluxo completo **sem comprar domínio**, existe um modo de
+teste **TEMPÓRIO e desativado por padrão**:
+
+- `RESEND_TEST_MODE=True` (obrigatório para ativar) +
+  `RESEND_TEST_EMAIL=seu-email-verificado@na-conta` (o endereço autorizado
+  pelo Resend, ex.: o e-mail da própria conta).
+- Com isso, **apenas o destinatário** é redirecionado para `RESEND_TEST_EMAIL`
+  e o remetente passa a ser `onboarding@resend.dev` (único aceito em modo de
+  teste do Resend). O token e o link continuam pertencendo ao usuário real que
+  fez o cadastro.
+- **Fora desse modo, o comportamento normal é SEMPRE `to=user.email`** e usa
+  o `DEFAULT_FROM_EMAIL` configurado.
+- Segurança: se `RESEND_TEST_MODE=True` mas `RESEND_TEST_EMAIL` estiver vazio,
+  o envio falha com um erro de configuração claro (nunca em silêncio).
+
+> ⚠️ **Temporário:** quando um domínio for verificado no Resend, remova as
+> variáveis `RESEND_TEST_MODE`/`RESEND_TEST_EMAIL` e volte a usar o fluxo
+> normal.
+
 ## Validação de qualidade
 
 ### Backend (Django)

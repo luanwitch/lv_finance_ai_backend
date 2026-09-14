@@ -241,6 +241,16 @@ DEFAULT_FROM_EMAIL = os.getenv(
 # o desenvolvimento local e a suite de testes.
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
 
+# Modo de TESTE TEMPORARIO do Resend (apenas enquanto a conta estiver em modo
+# de teste do provedor e ainda nao houver dominio verificado). DESATIVADO por
+# padrao. Quando ativo (True) e com RESEND_TEST_EMAIL preenchido, o
+# destinatario do e-mail e redirecionado para esse endereco (autorizado pelo
+# Resend) somente para testes; o token e o link continuam pertencendo ao
+# usuario real. O fluxo normal, sem essa flag, SEMPRE usa o e-mail real do
+# usuario (to=user.email). Remover/desativar assim que um dominio for verificado.
+RESEND_TEST_MODE = os.getenv("RESEND_TEST_MODE", "False").lower() == "true"
+RESEND_TEST_EMAIL = os.getenv("RESEND_TEST_EMAIL", "")
+
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
 
 EMAIL_VERIFICATION_TOKEN_LIFETIME_HOURS = int(

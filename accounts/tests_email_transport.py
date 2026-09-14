@@ -1,4 +1,5 @@
 import logging
+import re
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -9,7 +10,9 @@ from httpx import ConnectError
 from rest_framework import status
 from rest_framework.test import APIClient
 
-from .email_service import EmailSendError, send_email
+from .email_service import RESEND_TEST_SENDER, EmailSendError, send_email
+from .models import EmailVerificationToken
+from .services import _token_hash
 
 User = get_user_model()
 
@@ -261,3 +264,156 @@ class EmailServiceUnitTests(TestCase):
                 html_message="<b>m</b>",
                 recipient_list=["httpunit@example.com"],
             )
+
+
+@override_settings(
+    RESEND_API_KEY="sk_testmode_placeholder",
+    RESEND_TEST_MODE=True,
+    RESEND_TEST_EMAIL="redirect-account@example.com",
+)
+class ResendTestModeRedirectTests(TestCase):
+    """Modo de TESTE temporario: so o destinatario e redirecionado."""
+
+    def setUp(self):
+        self.client = APIClient()
+        mail.outbox = []
+        cache.clear()
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_resend_redirects_recipient_but_token_belongs_to_user(self):
+        user = User.objects.create_user(
+            email="usuario@example.com",
+            password="strongpassword123",
+            is_verified=False,
+        )
+
+        with patch(
+            "accounts.email_service.httpx.post", return_value=FakeResponse()
+        ) as mock_post:
+            response = self.client.post(RESEND_URL, {"email": user.email})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        payload = mock_post.call_args.kwargs["json"]
+        self.assertEqual(payload["to"], ["redirect-account@example.com"])
+        self.assertEqual(payload["from"], RESEND_TEST_SENDER)
+
+        token = EmailVerificationToken.objects.get(user=user)
+        match = re.search(r"verify-email\?token=([A-Za-z0-9_-]+)", payload["html"])
+        self.assertIsNotNone(match)
+        self.assertEqual(_token_hash(match.group(1)), token.token_hash)
+
+    def test_register_redirects_recipient_and_keeps_user_token(self):
+        data = {
+            "first_name": "Teste",
+            "last_name": "Modo",
+            "email": "register-testmode@example.com",
+            "password": "strongpassword123",
+        }
+
+        with patch(
+            "accounts.email_service.httpx.post", return_value=FakeResponse()
+        ) as mock_post:
+            response = self.client.post(REGISTER_URL, data)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        user = User.objects.get(email=data["email"])
+        payload = mock_post.call_args.kwargs["json"]
+        self.assertEqual(payload["to"], ["redirect-account@example.com"])
+        self.assertEqual(payload["from"], RESEND_TEST_SENDER)
+
+        token = EmailVerificationToken.objects.get(user=user)
+        match = re.search(r"verify-email\?token=([A-Za-z0-9_-]+)", payload["html"])
+        self.assertIsNotNone(match)
+        self.assertEqual(_token_hash(match.group(1)), token.token_hash)
+
+    def test_send_failure_still_returns_500_in_test_mode(self):
+        user = User.objects.create_user(
+            email="testmodefail@example.com",
+            password="strongpassword123",
+            is_verified=False,
+        )
+
+        with patch(
+            "accounts.email_service.httpx.post",
+            side_effect=ConnectError("network is unreachable"),
+        ):
+            response = self.client.post(RESEND_URL, {"email": user.email})
+
+        self.assertEqual(response.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        self.assertIn("Nao foi possivel enviar o e-mail", response.data["detail"])
+
+
+@override_settings(
+    RESEND_API_KEY="sk_testmode_placeholder",
+    RESEND_TEST_MODE=True,
+    RESEND_TEST_EMAIL="",
+)
+class ResendTestModeMissingEmailTests(TestCase):
+    """Modo de teste sem RESEND_TEST_EMAIL falha de forma clara e segura."""
+
+    def setUp(self):
+        self.client = APIClient()
+        mail.outbox = []
+        cache.clear()
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_missing_test_email_returns_500_with_safe_message(self):
+        user = User.objects.create_user(
+            email="missingconfig@example.com",
+            password="strongpassword123",
+            is_verified=False,
+        )
+
+        with patch("accounts.email_service.httpx.post") as mock_post:
+            response = self.client.post(RESEND_URL, {"email": user.email})
+
+        self.assertEqual(response.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        self.assertIn("Nao foi possivel enviar o e-mail", response.data["detail"])
+        mock_post.assert_not_called()
+
+    def test_missing_test_email_raises_clear_config_error(self):
+        with self.assertRaises(EmailSendError) as ctx:
+            send_email(
+                subject="s",
+                message="m",
+                html_message="<b>m</b>",
+                recipient_list=["missingconfig@example.com"],
+            )
+        self.assertIn("RESEND_TEST_EMAIL", str(ctx.exception))
+
+
+class ResendNormalModeDefaultTests(TestCase):
+    """Sem o modo de teste ativo, o comportamento normal e to=user.email."""
+
+    def setUp(self):
+        self.client = APIClient()
+        mail.outbox = []
+        cache.clear()
+
+    def tearDown(self):
+        cache.clear()
+
+    @override_settings(
+        RESEND_API_KEY="sk_testmode_placeholder",
+        RESEND_TEST_MODE=False,
+        RESEND_TEST_EMAIL="redirect-account@example.com",
+    )
+    def test_normal_mode_keeps_user_email_even_with_test_email_set(self):
+        user = User.objects.create_user(
+            email="normalmode@example.com",
+            password="strongpassword123",
+            is_verified=False,
+        )
+
+        with patch(
+            "accounts.email_service.httpx.post", return_value=FakeResponse()
+        ) as mock_post:
+            response = self.client.post(RESEND_URL, {"email": user.email})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        payload = mock_post.call_args.kwargs["json"]
+        self.assertEqual(payload["to"], [user.email])
