@@ -412,3 +412,35 @@ class ReconciliationAuditTests(TestCase):
         self.assertEqual(Decimal(str(data["book_balance"])), Decimal("257.07"))
         self.assertEqual(Decimal(str(data["total_liquidity_with_limit"])), Decimal("340.07"))
         self.assertEqual(Decimal(str(data["available_credit"])), Decimal("83.00"))
+
+    def test_reconciliation_audit_scenario_with_debit_adjustment_id_70(self):
+        """Cenário auditado: Meta R$ 263,27, Receitas R$ 1.543,46, Despesas R$ 1.102,46 e Ajuste Débito R$ 177,73."""
+        from transactions.services import calculate_reconciled_balance
+
+        # 1. Base acumulada
+        total_income = Decimal("1543.46")
+        pure_expenses = Decimal("1102.46")
+        adjustment_debit = Decimal("177.73")
+        overdraft_limit = Decimal("83.00")
+
+        transactions = [
+            {"type": "income", "amount": total_income, "is_settled": True},
+            {"type": "expense", "amount": pure_expenses, "is_settled": True},
+            {"type": "adjustment_debit", "amount": adjustment_debit, "is_settled": True},
+        ]
+
+        result = calculate_reconciled_balance(
+            initial_balance=Decimal("0.00"),
+            transactions=transactions,
+            overdraft_limit=overdraft_limit,
+            expected_real_balance=Decimal("263.27"),
+        )
+
+        # Asserções de governança contábil
+        self.assertEqual(result.balance, Decimal("263.27"))
+        self.assertEqual(result.total_liquidity_with_limit, Decimal("346.27"))
+        self.assertEqual(result.available_credit, Decimal("83.00"))
+        self.assertEqual(result.discrepancy, Decimal("0.00"))
+
+        assert result.balance == Decimal("263.27")
+        assert result.total_liquidity_with_limit == Decimal("346.27")
