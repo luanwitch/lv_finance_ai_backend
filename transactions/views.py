@@ -1,3 +1,4 @@
+from decimal import Decimal
 from django.db.models import Sum
 from rest_framework import viewsets
 from rest_framework.decorators import action
@@ -43,23 +44,35 @@ class TransactionViewSet(viewsets.ModelViewSet):
 
         total_income = (
             transactions
-            .filter(type="income")
+            .filter(type__in=[Transaction.TYPE_INCOME, Transaction.TYPE_ADJUSTMENT_CREDIT])
             .aggregate(total=Sum("amount"))["total"]
-            or 0
+            or Decimal("0.00")
         )
 
         total_expense = (
             transactions
-            .filter(type="expense")
+            .filter(type__in=[Transaction.TYPE_EXPENSE, Transaction.TYPE_ADJUSTMENT_DEBIT])
             .aggregate(total=Sum("amount"))["total"]
-            or 0
+            or Decimal("0.00")
         )
 
         balance = total_income - total_expense
 
+        # Cheque especial isolado 100% como metadado informativo
+        overdraft_param = request.query_params.get("overdraft_limit", "0.00")
+        try:
+            overdraft_limit = Decimal(str(overdraft_param)).quantize(Decimal("0.01"))
+        except Exception:
+            overdraft_limit = Decimal("0.00")
+
+        total_liquidity_with_limit = balance + overdraft_limit
+
         return Response({
             "balance": balance,
+            "book_balance": balance,
             "income": total_income,
             "expense": total_expense,
+            "available_credit": overdraft_limit,
+            "total_liquidity_with_limit": total_liquidity_with_limit,
             "transactions": transactions.count(),
         })

@@ -300,3 +300,115 @@ class TransactionCategoryFKTests(TestCase):
         }
         response = self.client.post(self.url, data, format="json")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class ReconciliationAuditTests(TestCase):
+    """Testes unitários reproduzindo o cenário de auditoria e conciliação financeira do Lv Finance IA."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            email="auditor@lvfinance.ia",
+            password="auditpassword123",
+        )
+        self.client.force_authenticate(user=self.user)
+
+    def test_reconciliation_audit_scenario_service(self):
+        from transactions.services import calculate_reconciled_balance
+
+        # 1. Base inicial considerada
+        initial_balance = Decimal("1160.00")
+
+        # 2. 18 saídas confirmadas e liquidadas (soma exata = R$ 1.044,19)
+        debited_expenses = [
+            Decimal("220.00"), Decimal("5.21"), Decimal("28.32"), Decimal("5.20"),
+            Decimal("350.00"), Decimal("30.00"), Decimal("6.00"), Decimal("21.12"),
+            Decimal("20.00"), Decimal("30.00"), Decimal("15.00"), Decimal("9.95"),
+            Decimal("15.00"), Decimal("9.95"), Decimal("50.00"), Decimal("137.79"),
+            Decimal("73.16"), Decimal("17.49"),
+        ]
+        self.assertEqual(sum(debited_expenses), Decimal("1044.19"))
+
+        transactions = [
+            {"type": "expense", "amount": amt, "is_settled": True}
+            for amt in debited_expenses
+        ]
+
+        # 3. Lançamento de ajuste de conciliação (+R$ 141,26)
+        adjustment_credit = Decimal("141.26")
+        transactions.append({
+            "type": "adjustment_credit",
+            "amount": adjustment_credit,
+            "is_settled": True,
+        })
+
+        # 4. Limite bancário (cheque especial) configurado: R$ 83,00 (NÃO é patrimônio)
+        overdraft_limit = Decimal("83.00")
+
+        # 5. Execução do motor de conciliação
+        result = calculate_reconciled_balance(
+            initial_balance=initial_balance,
+            transactions=transactions,
+            overdraft_limit=overdraft_limit,
+            expected_real_balance=Decimal("257.07"),
+        )
+
+        # 6. Asserções obrigatórias
+        balance = result.balance
+        total_liquidity_with_limit = result.total_liquidity_with_limit
+
+        self.assertEqual(balance, Decimal("257.07"))
+        self.assertEqual(total_liquidity_with_limit, Decimal("340.07"))
+        self.assertEqual(result.available_credit, Decimal("83.00"))
+        self.assertEqual(result.discrepancy, Decimal("0.00"))
+
+        # Asserts literais solicitados
+        assert balance == Decimal("257.07")
+        assert total_liquidity_with_limit == Decimal("340.07")
+
+    def test_reconciliation_audit_scenario_integration_api(self):
+        # Criação da base inicial como receita
+        Transaction.objects.create(
+            user=self.user,
+            title="Base Inicial de Abertura",
+            amount=Decimal("1160.00"),
+            type=Transaction.TYPE_INCOME,
+            date=timezone.now().date(),
+        )
+
+        # Criação das 18 despesas liquidadas
+        debited_expenses = [
+            Decimal("220.00"), Decimal("5.21"), Decimal("28.32"), Decimal("5.20"),
+            Decimal("350.00"), Decimal("30.00"), Decimal("6.00"), Decimal("21.12"),
+            Decimal("20.00"), Decimal("30.00"), Decimal("15.00"), Decimal("9.95"),
+            Decimal("15.00"), Decimal("9.95"), Decimal("50.00"), Decimal("137.79"),
+            Decimal("73.16"), Decimal("17.49"),
+        ]
+        for i, val in enumerate(debited_expenses):
+            Transaction.objects.create(
+                user=self.user,
+                title=f"Despesa liquidada #{i+1}",
+                amount=val,
+                type=Transaction.TYPE_EXPENSE,
+                date=timezone.now().date(),
+            )
+
+        # Criação do lançamento de ajuste de conciliação
+        Transaction.objects.create(
+            user=self.user,
+            title="Ajuste de Conciliação Bancária",
+            amount=Decimal("141.26"),
+            type=Transaction.TYPE_ADJUSTMENT_CREDIT,
+            date=timezone.now().date(),
+        )
+
+        # Consulta ao endpoint de resumo com limite de cheque especial R$ 83,00
+        url = "/api/transactions/transactions/summary/?overdraft_limit=83.00"
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        data = response.data
+        self.assertEqual(Decimal(str(data["balance"])), Decimal("257.07"))
+        self.assertEqual(Decimal(str(data["book_balance"])), Decimal("257.07"))
+        self.assertEqual(Decimal(str(data["total_liquidity_with_limit"])), Decimal("340.07"))
+        self.assertEqual(Decimal(str(data["available_credit"])), Decimal("83.00"))
