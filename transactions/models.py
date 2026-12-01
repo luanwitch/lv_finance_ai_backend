@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.db import models
@@ -10,23 +10,36 @@ def compute_tributo_total(
     estadual=None,
     municipal=None,
     total=None,
+    max_amount=None,
 ) -> Decimal:
     """Calcula o total de tributos garantindo soma correta dos componentes IBPT
-    ou preservando o total aproximado quando não há discriminação por esfera.
+    ou preservando o total aproximado quando não há discriminação por esfera,
+    descartando totais inválidos maiores que o valor da nota (`max_amount`).
     """
     def _dec(val) -> Decimal:
         if val is None or val == "":
             return Decimal("0.00")
-        return max(Decimal("0.00"), Decimal(str(val)).quantize(Decimal("0.01")))
+        try:
+            return max(Decimal("0.00"), Decimal(str(val)).quantize(Decimal("0.01")))
+        except (InvalidOperation, ValueError):
+            return Decimal("0.00")
 
     fed = _dec(federal)
     est = _dec(estadual)
     mun = _dec(municipal)
     explicit_total = _dec(total)
+    max_allowed = _dec(max_amount)
 
     parts_sum = (fed + est + mun).quantize(Decimal("0.01"))
+
+    if max_allowed > Decimal("0.00") and explicit_total > max_allowed:
+        explicit_total = Decimal("0.00")
+
     if parts_sum > Decimal("0.00"):
+        if max_allowed > Decimal("0.00") and parts_sum > max_allowed:
+            return min(explicit_total, max_allowed) if explicit_total > Decimal("0.00") else Decimal("0.00")
         return max(explicit_total, parts_sum).quantize(Decimal("0.01"))
+
     return explicit_total
 
 

@@ -357,57 +357,96 @@ def _validate_sefaz_url(url: str) -> str:
     return url
 
 
-def _extract_taxes_from_text(text: str) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+_CURRENCY_TOKEN = r"(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2}|\d+\.\d{2})"
+
+
+def _extract_taxes_from_text(
+    text: str,
+    *,
+    max_amount: Decimal | None = None,
+) -> tuple[Decimal, Decimal, Decimal, Decimal]:
     """Extrai tributos federais, estaduais, municipais e total de um texto de cupom/SEFAZ."""
     fed = Decimal("0.00")
     est = Decimal("0.00")
     mun = Decimal("0.00")
     tot = Decimal("0.00")
 
+    def _within_cap(val: Decimal) -> bool:
+        if val <= Decimal("0.00"):
+            return True
+        if max_amount is not None and max_amount > Decimal("0.00") and val > max_amount:
+            return False
+        return True
+
     normalized = " ".join((text or "").split())
 
     # Padrão IBPT discriminado em linha única:
     # Ex: "Trib aprox R$: 4,12 Federal, 7,30 Estadual e 0,00 Municipal"
+    # ou "Trib aprox R$: 12,74 Fed e 0,00 Est e 0,00 Mun"
     m_ibpt = re.search(
-        r"([\d.,]+)\s*Federal[,;\s]+(?:R\$\s*)?([\d.,]+)\s*Estadual(?:\s*(?:e|,)\s*(?:R\$\s*)?([\d.,]+)\s*Municipal)?",
+        rf"{_CURRENCY_TOKEN}\s*(?:Federal|Fed\.?)\b[,;\se]+(?:R\$\s*)?{_CURRENCY_TOKEN}\s*(?:Estadual|Est\.?)\b(?:\s*(?:e|,)\s*(?:R\$\s*)?{_CURRENCY_TOKEN}\s*(?:Municipal|Mun\.?)\b)?",
         normalized,
         re.IGNORECASE,
     )
     if m_ibpt:
-        fed = parse_br_decimal(m_ibpt.group(1))
-        est = parse_br_decimal(m_ibpt.group(2))
-        if m_ibpt.group(3):
-            mun = parse_br_decimal(m_ibpt.group(3))
+        c_fed = parse_br_decimal(m_ibpt.group(1))
+        c_est = parse_br_decimal(m_ibpt.group(2))
+        c_mun = parse_br_decimal(m_ibpt.group(3)) if m_ibpt.group(3) else Decimal("0.00")
+        if _within_cap(c_fed):
+            fed = c_fed
+        if _within_cap(c_est):
+            est = c_est
+        if _within_cap(c_mun):
+            mun = c_mun
 
-    # Padrão com rótulo antes do valor: "Federal: R$ 4,12" / "Tributo Federal R$ 4,12"
+    # Padrão com rótulo antes do valor: "Federal: R$ 4,12" / "Fed: R$ 12,74"
     if fed == Decimal("0.00"):
-        m_fed = re.search(r"Federal\s*[:=-]?\s*R?\$?\s*([\d.,]+)", normalized, re.IGNORECASE)
+        m_fed = re.search(
+            rf"\b(?:Tributo\s+)?(?:Federal|Fed\.?)\b\s*[:=-]?\s*R?\$?\s*{_CURRENCY_TOKEN}",
+            normalized,
+            re.IGNORECASE,
+        )
         if m_fed:
-            fed = parse_br_decimal(m_fed.group(1))
+            c_fed = parse_br_decimal(m_fed.group(1))
+            if _within_cap(c_fed):
+                fed = c_fed
     if est == Decimal("0.00"):
-        m_est = re.search(r"Estadual\s*[:=-]?\s*R?\$?\s*([\d.,]+)", normalized, re.IGNORECASE)
+        m_est = re.search(
+            rf"\b(?:Tributo\s+)?(?:Estadual|Est\.?)\b\s*[:=-]?\s*R?\$?\s*{_CURRENCY_TOKEN}",
+            normalized,
+            re.IGNORECASE,
+        )
         if m_est:
-            est = parse_br_decimal(m_est.group(1))
+            c_est = parse_br_decimal(m_est.group(1))
+            if _within_cap(c_est):
+                est = c_est
     if mun == Decimal("0.00"):
-        m_mun = re.search(r"Municipal\s*[:=-]?\s*R?\$?\s*([\d.,]+)", normalized, re.IGNORECASE)
+        m_mun = re.search(
+            rf"\b(?:Tributo\s+)?(?:Municipal|Mun\.?)\b\s*[:=-]?\s*R?\$?\s*{_CURRENCY_TOKEN}",
+            normalized,
+            re.IGNORECASE,
+        )
         if m_mun:
-            mun = parse_br_decimal(m_mun.group(1))
+            c_mun = parse_br_decimal(m_mun.group(1))
+            if _within_cap(c_mun):
+                mun = c_mun
 
     # Padrão total aproximado (Lei 12.741/2012 / SVRS / SP / MG)
+    # Limita a distância após o rótulo e exige valor decimal (evita capturar nº da nota/protocolo/CEP).
     for pat in (
-        r"Tributos?\s+Totais?\s+Incidentes[^:]*[:\s]+R?\$?\s*([\d.,]+)",
-        r"Valor\s+aproximado\s+dos\s+tributos[^:]*[:\s]+R?\$?\s*([\d.,]+)",
-        r"Informação\s+dos\s+Tributos\s+Totais[^:]*[:\s]+R?\$?\s*([\d.,]+)",
-        r"Total\s+(?:aproximado\s+)?(?:de\s+)?tributos[^:]*[:\s]+R?\$?\s*([\d.,]+)",
-        r"Trib\.?\s*aprox\.?\s*[:=]?\s*R?\$?\s*([\d.,]+)",
+        rf"Tributos?\s+Totais?\s+Incidentes(?:\s*\([^)]{{0,50}}\))?\s*[:=-]?\s*(?:R\$\s*)?{_CURRENCY_TOKEN}",
+        rf"Valor\s+aproximado\s+dos\s+tributos(?:\s*\([^)]{{0,50}}\))?\s*[:=-]?\s*(?:R\$\s*)?{_CURRENCY_TOKEN}",
+        rf"Informa[cç][aã]o\s+dos\s+Tributos\s+Totais(?:\s*\([^)]{{0,50}}\))?\s*[:=-]?\s*(?:R\$\s*)?{_CURRENCY_TOKEN}",
+        rf"Total\s+(?:aproximado\s+)?(?:de\s+)?tributos(?:\s*\([^)]{{0,50}}\))?\s*[:=-]?\s*(?:R\$\s*)?{_CURRENCY_TOKEN}",
+        rf"Trib\.?\s*aprox\.?\s*(?:R\$\s*)?[:=-]?\s*(?:R\$\s*)?{_CURRENCY_TOKEN}",
     ):
         m_tot = re.search(pat, normalized, re.IGNORECASE)
         if m_tot:
             candidate = parse_br_decimal(m_tot.group(1))
-            if candidate > tot:
+            if _within_cap(candidate) and candidate > tot:
                 tot = candidate
 
-    computed_tot = compute_tributo_total(fed, est, mun, tot)
+    computed_tot = compute_tributo_total(fed, est, mun, tot, max_amount=max_amount)
     return fed, est, mun, computed_tot
 
 
@@ -458,8 +497,15 @@ def parse_nfce_xml(xml_content: str, url: str = "") -> dict[str, Any]:
     v_tot_trib = parse_br_decimal(_find_text(icms_tot, "vTotTrib"))
 
     inf_cpl = _find_text(_find_first(inf_nfe, "infAdic"), "infCpl")
-    fed, est, mun, computed_tot = _extract_taxes_from_text(inf_cpl)
-    tributo_total = compute_tributo_total(fed, est, mun, max(v_tot_trib, computed_tot))
+    tax_cap = valor_total if valor_total > Decimal("0.00") else None
+    fed, est, mun, computed_tot = _extract_taxes_from_text(inf_cpl, max_amount=tax_cap)
+    tributo_total = compute_tributo_total(
+        fed,
+        est,
+        mun,
+        max(v_tot_trib, computed_tot),
+        max_amount=tax_cap,
+    )
 
     forma_pagamento = ""
     det_pag = _find_first(inf_nfe, "detPag")
@@ -580,13 +626,24 @@ def parse_nfce_html(html_content: str, url: str = "") -> dict[str, Any]:
         if m_pag:
             forma_pagamento = m_pag.group(1).strip()[:80]
 
-    # Tributos (SVRS .txtObs ou regex no texto completo)
-    obs_text = " ".join(el.get_text(" ", strip=True) for el in soup.select(".txtObs, #infos"))
-    fed, est, mun, tributo_total = _extract_taxes_from_text(f"{obs_text} {full_text}")
+    # Tributos (SVRS .txtObs / #infos primeiro para evitar números de protocolo/NF)
+    tax_cap = valor_total if valor_total > Decimal("0.00") else None
+    obs_text = " ".join(
+        el.get_text(" ", strip=True) for el in soup.select("#linhaTrib, .txtObs, #infos")
+    )
+    fed, est, mun, tributo_total = _extract_taxes_from_text(obs_text, max_amount=tax_cap)
+    if tributo_total == Decimal("0.00"):
+        fed, est, mun, tributo_total = _extract_taxes_from_text(full_text, max_amount=tax_cap)
     if tributo_total == Decimal("0.00"):
         obs_span = soup.select_one(".totalNumb.txtObs")
         if obs_span:
-            tributo_total = parse_br_decimal(obs_span.get_text(strip=True))
+            tributo_total = compute_tributo_total(
+                fed,
+                est,
+                mun,
+                parse_br_decimal(obs_span.get_text(strip=True)),
+                max_amount=tax_cap,
+            )
 
     # Itens (#tabResult tr)
     itens: list[dict[str, Any]] = []
@@ -681,7 +738,10 @@ def parse_nfce_text(raw_text: str) -> dict[str, Any]:
             if val > valor_total:
                 valor_total = val
 
-    fed, est, mun, tributo_total = _extract_taxes_from_text(text)
+    fed, est, mun, tributo_total = _extract_taxes_from_text(
+        text,
+        max_amount=valor_total if valor_total > Decimal("0.00") else None,
+    )
 
     forma_pagamento = ""
     for kw in ("Cartão de Crédito", "Cartão de Débito", "Pix", "Dinheiro", "Vale Alimentação"):
@@ -824,6 +884,8 @@ def extract_nfce_with_ai(
         "Regras:\n"
         "- Se o cupom trouxer apenas o total aproximado de tributos (Lei 12.741/IBPT) sem detalhar Federal/Estadual/Municipal, preencha os três com 0 e coloque o valor em tributo_total.\n"
         "- Se trouxer Federal, Estadual e Municipal, informe cada um e some em tributo_total.\n"
+        "- tributo_total NUNCA pode ser maior que valor_total nem confundido com nº da nota, protocolo, CEP ou código IBPT.\n"
+        "- Não abrevie nem corte emitente_nome.\n"
         "- Defina confidence=\"low\" se a imagem estiver cortada, borrada, ilegível ou sem valor total/estabelecimento claros; caso contrário, confidence=\"high\".\n"
         "- Use 0 para valores numéricos não encontrados."
     )
@@ -951,7 +1013,14 @@ def normalize_ai_nfce_dict(
     fed = parse_br_decimal(raw.get("tributo_federal"))
     est = parse_br_decimal(raw.get("tributo_estadual"))
     mun = parse_br_decimal(raw.get("tributo_municipal"))
-    tot = compute_tributo_total(fed, est, mun, parse_br_decimal(raw.get("tributo_total")))
+    tax_cap = valor_total if valor_total > Decimal("0.00") else None
+    tot = compute_tributo_total(
+        fed,
+        est,
+        mun,
+        parse_br_decimal(raw.get("tributo_total")),
+        max_amount=tax_cap,
+    )
 
     emitente_nome = str(raw.get("emitente_nome") or "").strip()[:200]
     emitente_cnpj = normalize_cnpj(str(raw.get("emitente_cnpj") or ""))
@@ -1016,6 +1085,16 @@ def normalize_ai_nfce_dict(
 
 def _finalize_nfce_payload(payload: dict[str, Any]) -> dict[str, Any]:
     valor_total = parse_br_decimal(payload.get("valor_total"))
+    fed = parse_br_decimal(payload.get("tributo_federal"))
+    est = parse_br_decimal(payload.get("tributo_estadual"))
+    mun = parse_br_decimal(payload.get("tributo_municipal"))
+    tot = compute_tributo_total(
+        fed,
+        est,
+        mun,
+        parse_br_decimal(payload.get("tributo_total")),
+        max_amount=valor_total if valor_total > Decimal("0.00") else None,
+    )
     emitente_nome = payload.get("emitente_nome") or ""
     explicit_conf = str(payload.get("confidence") or "").lower()
     if explicit_conf in {"high", "low"}:
@@ -1027,10 +1106,10 @@ def _finalize_nfce_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "valor_total": f"{valor_total:.2f}",
-        "tributo_federal": f"{parse_br_decimal(payload.get('tributo_federal')):.2f}",
-        "tributo_estadual": f"{parse_br_decimal(payload.get('tributo_estadual')):.2f}",
-        "tributo_municipal": f"{parse_br_decimal(payload.get('tributo_municipal')):.2f}",
-        "tributo_total": f"{parse_br_decimal(payload.get('tributo_total')):.2f}",
+        "tributo_federal": f"{fed:.2f}",
+        "tributo_estadual": f"{est:.2f}",
+        "tributo_municipal": f"{mun:.2f}",
+        "tributo_total": f"{tot:.2f}",
         "emitente_nome": emitente_nome,
         "emitente_cnpj": payload.get("emitente_cnpj") or "",
         "data_emissao": payload.get("data_emissao"),

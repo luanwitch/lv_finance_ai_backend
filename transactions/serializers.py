@@ -237,7 +237,19 @@ class TransactionSerializer(serializers.ModelSerializer):
                 "tributo_total",
                 self.instance.tributo_total if self.instance else Decimal("0.00"),
             )
-            attrs["tributo_total"] = compute_tributo_total(fed, est, mun, tot)
+            effective_max = (
+                attrs.get("valor_total")
+                or attrs.get("amount")
+                or (self.instance.valor_total if self.instance else None)
+                or (self.instance.amount if self.instance else None)
+            )
+            attrs["tributo_total"] = compute_tributo_total(
+                fed,
+                est,
+                mun,
+                tot,
+                max_amount=effective_max,
+            )
 
         return attrs
 

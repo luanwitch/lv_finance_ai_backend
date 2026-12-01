@@ -181,6 +181,44 @@ class NfceParserUnitTests(TestCase):
         with self.assertRaises(NfceExtractionError):
             extract_nfce_from_url("https://example.com/nfce")
 
+    def test_compute_tributo_total_discards_inflated_total_above_valor_total(self):
+        self.assertEqual(
+            compute_tributo_total("12.74", "0.00", "0.00", "387114.00", max_amount="16.47"),
+            Decimal("12.74"),
+        )
+        self.assertEqual(
+            compute_tributo_total("0.00", "0.00", "0.00", "387114.00", max_amount="16.47"),
+            Decimal("0.00"),
+        )
+
+    def test_parse_nfce_html_ignores_spurious_invoice_number_in_tax_regex(self):
+        sefaz_rs_html = f"""
+        <html>
+          <body>
+            <div id="conteudo">
+              <div id="u20" class="txtTopo">CIA APOLO DE SUPERMERCADOS CAXIAS DO SUL</div>
+              <div>CNPJ: 87.558.037/0020-80</div>
+              <div id="totalNota">
+                <span class="totalNumb txtMax">16,47</span>
+                <label class="tx">Pix</label>
+              </div>
+              <div id="infos">
+                <div>Informação dos Tributos Totais Incidentes (Lei Federal 12.741/2012)</div>
+                <div>Número NFC-e 387114 Série 101 Emissão: 01/12/2026 18:10:00</div>
+                <div>Trib aprox R$: 12,74 Fed e 0,00 Est e 0,00 Mun Fonte: IBPT</div>
+                <span class="chave">{SAMPLE_CHAVE}</span>
+              </div>
+            </div>
+          </body>
+        </html>
+        """
+        data = parse_nfce_html(sefaz_rs_html, url=SAMPLE_SEFAZ_URL)
+        self.assertEqual(data["emitente_nome"], "CIA APOLO DE SUPERMERCADOS CAXIAS DO SUL")
+        self.assertEqual(data["emitente_cnpj"], "87558037002080")
+        self.assertEqual(data["valor_total"], "16.47")
+        self.assertEqual(data["tributo_federal"], "12.74")
+        self.assertEqual(data["tributo_total"], "12.74")
+
 
 class NfceApiTests(TestCase):
     def setUp(self):
@@ -513,3 +551,27 @@ class NfceApiTests(TestCase):
         self.assertEqual(res.data["confidence"], "high")
         self.assertEqual(res.data["extracted"]["emitente_nome"], "FARMACIA VIDA")
         self.assertEqual(Transaction.objects.filter(user=self.user).count(), 0)
+
+    def test_import_nfce_sanitizes_inflated_tributo_total_and_keeps_full_title(self):
+        res = self.client.post(
+            self.import_url,
+            {
+                "valor_total": "16.47",
+                "tributo_federal": "12.74",
+                "tributo_estadual": "0.00",
+                "tributo_municipal": "0.00",
+                "tributo_total": "387114.00",
+                "emitente_nome": "CIA APOLO DE SUPERMERCADOS CAXIAS DO SUL",
+                "emitente_cnpj": "87558037002080",
+                "date": "2026-12-01",
+                "chave_acesso": SAMPLE_CHAVE,
+                "forma_pagamento": "Pix",
+                "category": "alimentacao",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data["title"], "CIA APOLO DE SUPERMERCADOS CAXIAS DO SUL")
+        self.assertEqual(res.data["emitente_nome"], "CIA APOLO DE SUPERMERCADOS CAXIAS DO SUL")
+        self.assertEqual(res.data["tributo_federal"], "12.74")
+        self.assertEqual(res.data["tributo_total"], "12.74")
