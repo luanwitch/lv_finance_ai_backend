@@ -2,6 +2,7 @@ from datetime import datetime
 import base64
 from decimal import Decimal
 
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Q, Sum
 from django.utils import timezone
 from rest_framework import status, viewsets
@@ -28,6 +29,49 @@ from .serializers import (
     NfceExtractSerializer,
     TransactionSerializer,
 )
+
+
+def _normalize_merchant_name(name: str | None) -> str:
+    return " ".join((name or "").strip().lower().split())
+
+
+def _find_existing_receipt_duplicate(user, extracted: dict) -> tuple[bool, str]:
+    """Detecta duplicidade por chave de acesso ou por mesmo valor + data + emitente."""
+    chave = (extracted.get("chave_acesso") or "").strip()
+    if chave and Transaction.objects.filter(user=user, chave_acesso=chave).exists():
+        return True, "Esta NFC-e já foi importada anteriormente."
+
+    emitente = _normalize_merchant_name(extracted.get("emitente_nome"))
+    tx_date = (extracted.get("date") or "").strip()
+    try:
+        valor_dec = Decimal(str(extracted.get("valor_total") or "0.00")).quantize(
+            Decimal("0.01")
+        )
+    except Exception:
+        valor_dec = Decimal("0.00")
+
+    if emitente and tx_date and valor_dec > Decimal("0.00"):
+        candidates = Transaction.objects.filter(
+            user=user,
+            type=Transaction.TYPE_EXPENSE,
+            date=tx_date,
+            amount=valor_dec,
+        ).only("id", "title", "emitente_nome", "description")
+        for existing in candidates:
+            existing_emitente = _normalize_merchant_name(existing.emitente_nome)
+            existing_title = _normalize_merchant_name(existing.title)
+            existing_desc = _normalize_merchant_name(existing.description)
+            if (
+                emitente == existing_emitente
+                or emitente == existing_title
+                or (len(emitente) >= 5 and emitente in existing_desc)
+            ):
+                return (
+                    True,
+                    "Lançamento semelhante já registrado (mesmo valor, data e emitente).",
+                )
+
+    return False, ""
 
 
 def _extract_receipt_payload(request, data) -> dict:
@@ -199,15 +243,13 @@ class NfceExtractAPIView(APIView):
                 status=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
 
-        chave = extracted.get("chave_acesso")
-        already_exists = bool(
-            chave
-            and Transaction.objects.filter(
-                user=request.user,
-                chave_acesso=chave,
-            ).exists()
+        already_exists, duplicate_reason = _find_existing_receipt_duplicate(
+            request.user,
+            extracted,
         )
         extracted["already_imported"] = already_exists
+        if duplicate_reason:
+            extracted["duplicate_reason"] = duplicate_reason
         return Response(extracted, status=status.HTTP_200_OK)
 
 
@@ -271,14 +313,13 @@ class ImportReceiptAPIView(APIView):
             )
 
         chave = extracted.get("chave_acesso")
-        already_imported = bool(
-            chave
-            and Transaction.objects.filter(
-                user=request.user,
-                chave_acesso=chave,
-            ).exists()
+        already_imported, duplicate_reason = _find_existing_receipt_duplicate(
+            request.user,
+            extracted,
         )
         extracted["already_imported"] = already_imported
+        if duplicate_reason:
+            extracted["duplicate_reason"] = duplicate_reason
 
         confidence = extracted.get("confidence", "low")
         can_auto_save = (
@@ -294,6 +335,7 @@ class ImportReceiptAPIView(APIView):
                     "saved": False,
                     "confidence": confidence,
                     "already_imported": already_imported,
+                    "duplicate_reason": duplicate_reason,
                     "extracted": extracted,
                     "transaction": None,
                 },
@@ -328,7 +370,25 @@ class ImportReceiptAPIView(APIView):
             context={"request": request},
         )
         tx_serializer.is_valid(raise_exception=True)
-        instance = tx_serializer.save(user=request.user)
+        try:
+            with transaction.atomic():
+                instance = tx_serializer.save(user=request.user)
+        except IntegrityError:
+            dup_msg = "Esta NFC-e já foi importada anteriormente."
+            extracted["already_imported"] = True
+            extracted["duplicate_reason"] = dup_msg
+            return Response(
+                {
+                    "saved": False,
+                    "confidence": confidence,
+                    "already_imported": True,
+                    "duplicate_reason": dup_msg,
+                    "extracted": extracted,
+                    "transaction": None,
+                },
+                status=status.HTTP_200_OK,
+            )
+
         handle_event(EVENT_TRANSACTION_CREATED, request.user, instance)
 
         return Response(
@@ -336,6 +396,7 @@ class ImportReceiptAPIView(APIView):
                 "saved": True,
                 "confidence": confidence,
                 "already_imported": False,
+                "duplicate_reason": "",
                 "extracted": extracted,
                 "transaction": TransactionSerializer(
                     instance,

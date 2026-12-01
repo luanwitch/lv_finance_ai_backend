@@ -286,7 +286,7 @@ REST_FRAMEWORK = {
         "resend_verification": "5/hour",
         "password_reset": "5/hour",
         "ai_chat": "20/minute",
-        "receipt_import": "30/hour",
+        "receipt_import": "60/hour",
     },
     "EXCEPTION_HANDLER": "config.exceptions.custom_exception_handler",
 }

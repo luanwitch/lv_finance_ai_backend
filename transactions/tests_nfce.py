@@ -575,3 +575,94 @@ class NfceApiTests(TestCase):
         self.assertEqual(res.data["emitente_nome"], "CIA APOLO DE SUPERMERCADOS CAXIAS DO SUL")
         self.assertEqual(res.data["tributo_federal"], "12.74")
         self.assertEqual(res.data["tributo_total"], "12.74")
+
+    @override_settings(GEMINI_API_KEY="fake-gemini-key", AI_PROVIDER="gemini")
+    @patch("transactions.nfce_service.requests.post")
+    def test_import_receipt_detects_heuristic_duplicate_same_amount_date_emitente(self, mock_post):
+        Transaction.objects.create(
+            user=self.user,
+            title="CIA APOLO DE SUPERMERCADOS",
+            emitente_nome="CIA APOLO DE SUPERMERCADOS",
+            amount=Decimal("16.47"),
+            valor_total=Decimal("16.47"),
+            type=Transaction.TYPE_EXPENSE,
+            category="alimentacao",
+            date=date(2026, 12, 1),
+        )
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"valor_total": 16.47, "tributo_federal": 2.10, '
+                                    '"tributo_estadual": 0, "tributo_municipal": 0, '
+                                    '"tributo_total": 2.10, "emitente_nome": "Cia Apolo de Supermercados", '
+                                    '"emitente_cnpj": "87558037002080", '
+                                    '"data_emissao": "2026-12-01", '
+                                    '"chave_acesso": null, "forma_pagamento": "Pix", '
+                                    '"categoria": "alimentacao", "confidence": "high", "itens": []}'
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = mock_resp
+
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image_base64": "data:image/jpeg;base64,aGVsbG8=", "auto_save": True},
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertFalse(res.data["saved"])
+        self.assertTrue(res.data["already_imported"])
+        self.assertTrue(bool(res.data["duplicate_reason"]))
+        self.assertEqual(Transaction.objects.filter(user=self.user).count(), 1)
+
+    @override_settings(GEMINI_API_KEY="fake-gemini-key", AI_PROVIDER="gemini")
+    @patch("transactions.views.TransactionSerializer.save")
+    @patch("transactions.nfce_service.requests.post")
+    def test_import_receipt_handles_concurrent_integrity_error_cleanly(self, mock_post, mock_save):
+        from django.db import IntegrityError
+
+        mock_save.side_effect = IntegrityError("UNIQUE constraint failed")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"valor_total": 40.00, "tributo_federal": 3.00, '
+                                    '"tributo_estadual": 4.00, "tributo_municipal": 0, '
+                                    '"tributo_total": 7.00, "emitente_nome": "MERCADO CONCORRENTE", '
+                                    f'"emitente_cnpj": "", "data_emissao": "2026-12-01", '
+                                    f'"chave_acesso": "{SAMPLE_CHAVE}", "forma_pagamento": "Pix", '
+                                    '"categoria": "alimentacao", "confidence": "high", "itens": []}'
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = mock_resp
+
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image_base64": "data:image/jpeg;base64,aGVsbG8=", "auto_save": True},
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertFalse(res.data["saved"])
+        self.assertTrue(res.data["already_imported"])
+        self.assertIsNone(res.data["transaction"])
