@@ -1,7 +1,12 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
-from .views import TransactionViewSet
+from .views import (
+    ImportReceiptAPIView,
+    NfceExtractAPIView,
+    NfceImportAPIView,
+    TransactionViewSet,
+)
 
 router = DefaultRouter()
 router.register(
@@ -11,5 +16,8 @@ router.register(
 )
 
 urlpatterns = [
+    path("import-receipt/", ImportReceiptAPIView.as_view(), name="import-receipt"),
+    path("nfce/extract/", NfceExtractAPIView.as_view(), name="nfce-extract"),
+    path("nfce/import/", NfceImportAPIView.as_view(), name="nfce-import"),
     path("", include(router.urls)),
 ]

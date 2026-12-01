@@ -1,4 +1,8 @@
+import logging
+
 import requests
+
+logger = logging.getLogger(__name__)
 
 
 class OllamaService:
@@ -18,14 +22,10 @@ class OllamaService:
             timeout=120,
         )
 
-        print("STATUS:", response.status_code)
-        print("RESPOSTA BRUTA:")
-        print(response.text)
+        logger.debug("Ollama status=%s", response.status_code)
 
         response.raise_for_status()
 
         data = response.json()
-
-        print(data)
 
         return data.get("response", "")

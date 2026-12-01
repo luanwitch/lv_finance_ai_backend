@@ -1,5 +1,7 @@
+from decimal import Decimal
 import json
 
+from django.db.models import Q, Sum
 from rest_framework.exceptions import ValidationError
 
 from ai.memory.memory_service import MemoryService
@@ -32,22 +34,12 @@ class ChatService:
             # conectada o chat continua funcionando com os dados financeiros.
             memory_context = ""
 
-        transactions = Transaction.objects.filter(
-            user=user
+        totals = Transaction.objects.filter(user=user).aggregate(
+            income=Sum("amount", filter=Q(type=Transaction.TYPE_INCOME)),
+            expense=Sum("amount", filter=Q(type=Transaction.TYPE_EXPENSE)),
         )
-
-        income = sum(
-            t.amount
-            for t in transactions
-            if t.is_income
-        )
-
-        expense = sum(
-            t.amount
-            for t in transactions
-            if t.is_expense
-        )
-
+        income = totals["income"] or Decimal("0.00")
+        expense = totals["expense"] or Decimal("0.00")
         balance = income - expense
 
         prompt = f""""

@@ -1,11 +1,46 @@
+from decimal import Decimal
+
 from django.conf import settings
 from django.db import models
+from django.db.models import Q
+
+
+def compute_tributo_total(
+    federal=None,
+    estadual=None,
+    municipal=None,
+    total=None,
+) -> Decimal:
+    """Calcula o total de tributos garantindo soma correta dos componentes IBPT
+    ou preservando o total aproximado quando não há discriminação por esfera.
+    """
+    def _dec(val) -> Decimal:
+        if val is None or val == "":
+            return Decimal("0.00")
+        return max(Decimal("0.00"), Decimal(str(val)).quantize(Decimal("0.01")))
+
+    fed = _dec(federal)
+    est = _dec(estadual)
+    mun = _dec(municipal)
+    explicit_total = _dec(total)
+
+    parts_sum = (fed + est + mun).quantize(Decimal("0.01"))
+    if parts_sum > Decimal("0.00"):
+        return max(explicit_total, parts_sum).quantize(Decimal("0.01"))
+    return explicit_total
 
 
 class Transaction(models.Model):
+    TYPE_INCOME = "income"
+    TYPE_EXPENSE = "expense"
+    TYPE_ADJUSTMENT_CREDIT = "adjustment_credit"
+    TYPE_ADJUSTMENT_DEBIT = "adjustment_debit"
+
     TYPE_CHOICES = (
-        ("income", "Receita"),
-        ("expense", "Despesa"),
+        (TYPE_INCOME, "Receita"),
+        (TYPE_EXPENSE, "Despesa"),
+        (TYPE_ADJUSTMENT_CREDIT, "Ajuste de Crédito"),
+        (TYPE_ADJUSTMENT_DEBIT, "Ajuste de Débito"),
     )
 
     user = models.ForeignKey(
@@ -19,7 +54,7 @@ class Transaction(models.Model):
     )
 
     amount = models.DecimalField(
-        max_digits=10,
+        max_digits=12,
         decimal_places=2,
     )
 
@@ -38,7 +73,7 @@ class Transaction(models.Model):
     )
 
     type = models.CharField(
-        max_length=10,
+        max_length=20,
         choices=TYPE_CHOICES,
     )
 
@@ -46,6 +81,68 @@ class Transaction(models.Model):
 
     description = models.TextField(
         blank=True,
+    )
+
+    # Dados fiscais / NFC-e (opcionais para lançamentos manuais)
+    valor_total = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    tributo_federal = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    tributo_estadual = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    tributo_municipal = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    tributo_total = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    emitente_nome = models.CharField(
+        max_length=200,
+        blank=True,
+        default="",
+    )
+    emitente_cnpj = models.CharField(
+        max_length=20,
+        blank=True,
+        default="",
+    )
+    data_emissao = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+    chave_acesso = models.CharField(
+        max_length=60,
+        null=True,
+        blank=True,
+        default=None,
+    )
+    forma_pagamento = models.CharField(
+        max_length=80,
+        blank=True,
+        default="",
+    )
+    itens = models.JSONField(
+        default=list,
+        blank=True,
+    )
+    nfce_url = models.URLField(
+        max_length=500,
+        blank=True,
+        default="",
     )
 
     created_at = models.DateTimeField(
@@ -63,6 +160,17 @@ class Transaction(models.Model):
             models.Index(fields=["user"]),
             models.Index(fields=["date"]),
             models.Index(fields=["type"]),
+            models.Index(fields=["user", "date"]),
+            models.Index(fields=["user", "type", "date"]),
+            models.Index(fields=["user", "chave_acesso"]),
+        ]
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "chave_acesso"],
+                condition=Q(chave_acesso__isnull=False) & ~Q(chave_acesso=""),
+                name="unique_user_nfce_chave_acesso",
+            ),
         ]
 
     def __str__(self):
@@ -70,8 +178,8 @@ class Transaction(models.Model):
 
     @property
     def is_income(self):
-        return self.type == "income"
+        return self.type == self.TYPE_INCOME
 
     @property
     def is_expense(self):
-        return self.type == "expense"
+        return self.type == self.TYPE_EXPENSE

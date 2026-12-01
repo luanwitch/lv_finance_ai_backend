@@ -286,6 +286,7 @@ REST_FRAMEWORK = {
         "resend_verification": "5/hour",
         "password_reset": "5/hour",
         "ai_chat": "20/minute",
+        "receipt_import": "30/hour",
     },
     "EXCEPTION_HANDLER": "config.exceptions.custom_exception_handler",
 }
@@ -342,7 +343,11 @@ LOGGING = {
 # ---------------------------------------------------------------------------
 
 AI_PROVIDER = os.getenv("AI_PROVIDER", "ollama")
+AI_MODEL = os.getenv("AI_MODEL", "")
 AUTHENTICATION_API_KEY = os.getenv("AUTHENTICATION_API_KEY", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+LOVABLE_API_KEY = os.getenv("LOVABLE_API_KEY", "")
 
 # ---------------------------------------------------------------------------
 # HTTPS / Security (production only)

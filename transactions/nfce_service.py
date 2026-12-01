@@ -1,0 +1,1046 @@
+"""Serviço de extração, normalização e parser de NFC-e (URL QR Code SEFAZ, HTML/XML e OCR/IA)."""
+
+from __future__ import annotations
+
+import base64
+import ipaddress
+import json
+import re
+import socket
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import requests
+from bs4 import BeautifulSoup
+from django.conf import settings
+from django.utils import timezone
+
+from .categories import CATEGORY_SLUGS
+from .models import compute_tributo_total
+
+NFCE_TIMEOUT_SECONDS = 15
+MAX_RECEIPT_IMAGE_BYTES = 10 * 1024 * 1024
+ALLOWED_RECEIPT_MIME_TYPES = frozenset({
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+    "image/heic",
+    "image/heif",
+})
+
+CATEGORY_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
+    (
+        "alimentacao",
+        (
+            "supermercado",
+            "mercado",
+            "atacad",
+            "hortifruti",
+            "padaria",
+            "panificadora",
+            "restaurante",
+            "lanchonete",
+            "pizzaria",
+            "hamburgueria",
+            "cafeteria",
+            "acougue",
+            "açougue",
+            "bebidas",
+            "aliment",
+            "carrefour",
+            "zaffari",
+            "assaí",
+            "assai",
+            "big",
+            "pao de acucar",
+        ),
+    ),
+    (
+        "transporte",
+        (
+            "posto",
+            "combustivel",
+            "combustível",
+            "gasolina",
+            "etanol",
+            "diesel",
+            "estacionamento",
+            "pedagio",
+            "pedágio",
+            "auto pecas",
+            "autopeças",
+            "oficina",
+            "ipiranga",
+            "shell",
+            "petrobras",
+            "br mania",
+        ),
+    ),
+    (
+        "saude",
+        (
+            "farmacia",
+            "farmácia",
+            "drogaria",
+            "droga",
+            "panvel",
+            "raia",
+            "pacheco",
+            "sao joao",
+            "são joão",
+            "clinica",
+            "clínica",
+            "hospital",
+            "laboratorio",
+            "laboratório",
+            "otica",
+            "ótica",
+        ),
+    ),
+    (
+        "educacao",
+        (
+            "livraria",
+            "papelaria",
+            "escola",
+            "faculdade",
+            "universidade",
+            "curso",
+            "livro",
+        ),
+    ),
+    (
+        "moradia",
+        (
+            "ferragem",
+            "ferragens",
+            "construcao",
+            "construção",
+            "leroy",
+            "cassol",
+            "energia",
+            "eletrica",
+            "agua",
+            "saneamento",
+            "condominio",
+            "gas ",
+            "gás",
+            "utilidades",
+        ),
+    ),
+    (
+        "lazer",
+        (
+            "cinema",
+            "teatro",
+            "ingresso",
+            "entretenimento",
+            "parque",
+            "bar ",
+            "pub ",
+            "cervejaria",
+        ),
+    ),
+]
+
+PAYMENT_METHOD_MAP = {
+    "01": "Dinheiro",
+    "02": "Cheque",
+    "03": "Cartão de Crédito",
+    "04": "Cartão de Débito",
+    "05": "Crédito Loja",
+    "10": "Vale Alimentação",
+    "11": "Vale Refeição",
+    "12": "Vale Presente",
+    "13": "Vale Combustível",
+    "15": "Boleto Bancário",
+    "16": "Depósito Bancário",
+    "17": "Pix",
+    "18": "Transferência Bancária",
+    "19": "Programa de Fidelidade",
+    "90": "Sem Pagamento",
+    "99": "Outros",
+}
+
+
+class NfceExtractionError(Exception):
+    """Erro controlado ao consultar ou extrair dados de uma NFC-e."""
+
+
+def parse_br_decimal(raw: Any) -> Decimal:
+    """Converte número em formato brasileiro ('1.234,56') ou internacional ('1234.56') para Decimal."""
+    if raw is None:
+        return Decimal("0.00")
+    if isinstance(raw, Decimal):
+        return raw.quantize(Decimal("0.01"))
+    if isinstance(raw, (int, float)):
+        try:
+            return Decimal(str(raw)).quantize(Decimal("0.01"))
+        except InvalidOperation:
+            return Decimal("0.00")
+
+    text = str(raw).strip()
+    if not text:
+        return Decimal("0.00")
+
+    cleaned = re.sub(r"[^\d.,-]", "", text)
+    if not cleaned or cleaned in {"-", ".", ","}:
+        return Decimal("0.00")
+
+    # Se possui vírgula, assume separador decimal brasileiro (ex: 1.234,56 ou 45,90)
+    if "," in cleaned:
+        cleaned = cleaned.replace(".", "").replace(",", ".")
+    elif cleaned.count(".") > 1:
+        cleaned = cleaned.replace(".", "")
+
+    try:
+        return Decimal(cleaned).quantize(Decimal("0.01"))
+    except InvalidOperation:
+        return Decimal("0.00")
+
+
+def normalize_cnpj(raw: str | None) -> str:
+    if not raw:
+        return ""
+    digits = re.sub(r"\D", "", str(raw))
+    if len(digits) == 14:
+        return digits
+    return str(raw).strip()[:20]
+
+
+def format_cnpj(digits: str) -> str:
+    clean = re.sub(r"\D", "", digits or "")
+    if len(clean) != 14:
+        return digits or ""
+    return f"{clean[:2]}.{clean[2:5]}.{clean[5:8]}/{clean[8:12]}-{clean[12:]}"
+
+
+def extract_chave_acesso(text_or_url: str | None) -> str | None:
+    """Extrai os 44 dígitos da chave de acesso de uma URL ou texto de NFC-e."""
+    if not text_or_url:
+        return None
+
+    # 1. Parâmetros comuns em QR Code da SEFAZ (?p=<44d>|... ou ?chNFe=<44d>)
+    if text_or_url.startswith(("http://", "https://")):
+        parsed = urlparse(text_or_url)
+        qs = parse_qs(parsed.query)
+        for key in ("p", "chNFe", "chave", "chaveNFe"):
+            vals = qs.get(key)
+            if vals:
+                first = vals[0].split("|")[0]
+                digits = re.sub(r"\D", "", first)
+                if len(digits) == 44:
+                    return digits
+
+    # 2. 44 dígitos contínuos
+    m = re.search(r"(?<!\d)(\d{44})(?!\d)", text_or_url)
+    if m:
+        return m.group(1)
+
+    # 3. 11 blocos de 4 dígitos separados por espaço, ponto ou hífen
+    m_spaced = re.search(r"(?:\d{4}[\s.-]?){10}\d{4}", text_or_url)
+    if m_spaced:
+        digits = re.sub(r"\D", "", m_spaced.group(0))
+        if len(digits) == 44:
+            return digits
+
+    return None
+
+
+def parse_nfce_datetime(raw: str | None) -> tuple[datetime | None, str]:
+    """Retorna (datetime aware, YYYY-MM-DD)."""
+    if not raw:
+        today = timezone.localdate()
+        return None, today.isoformat()
+
+    text = str(raw).strip()
+
+    # Tenta ISO 8601 completo
+    try:
+        iso_candidate = text.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(iso_candidate)
+        if timezone.is_naive(dt):
+            dt = timezone.make_aware(dt, timezone.get_current_timezone())
+        return dt, dt.date().isoformat()
+    except ValueError:
+        pass
+
+    for fmt in (
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%d/%m/%Y",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+    ):
+        try:
+            dt = datetime.strptime(text[:19], fmt)
+            dt = timezone.make_aware(dt, timezone.get_current_timezone())
+            return dt, dt.date().isoformat()
+        except ValueError:
+            continue
+
+    m_date = re.search(r"(\d{2})/(\d{2})/(\d{4})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?", text)
+    if m_date:
+        day, month, year = int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3))
+        hour = int(m_date.group(4) or 12)
+        minute = int(m_date.group(5) or 0)
+        second = int(m_date.group(6) or 0)
+        try:
+            dt = datetime(year, month, day, hour, minute, second)
+            dt = timezone.make_aware(dt, timezone.get_current_timezone())
+            return dt, dt.date().isoformat()
+        except ValueError:
+            pass
+
+    return None, timezone.localdate().isoformat()
+
+
+def infer_category_from_nfce(emitente_nome: str = "", itens: list[dict[str, Any]] | None = None) -> str:
+    parts = [emitente_nome or ""]
+    for item in itens or []:
+        if isinstance(item, dict):
+            parts.append(str(item.get("descricao", "")))
+    haystack = " ".join(parts).lower()
+
+    for slug, keywords in CATEGORY_KEYWORDS:
+        if any(kw in haystack for kw in keywords):
+            return slug
+    return "outros"
+
+
+def _validate_sefaz_url(url: str) -> str:
+    url = (url or "").strip()
+    if not url:
+        raise NfceExtractionError("URL do QR Code da NFC-e não informada.")
+
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise NfceExtractionError("URL da NFC-e inválida. Informe uma URL http(s) da SEFAZ.")
+
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise NfceExtractionError("Host da URL da NFC-e inválido.")
+
+    # Bloqueia IPs privados/loopback (proteção SSRF)
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
+            raise NfceExtractionError("Endereço privado não permitido para consulta de NFC-e.")
+    except ValueError:
+        pass
+
+    if hostname in {"localhost"} or not (
+        hostname.endswith(".gov.br")
+        or "sefaz" in hostname
+        or "nfce" in hostname
+        or "fazenda" in hostname
+    ):
+        raise NfceExtractionError(
+            "A URL deve apontar para um portal oficial da SEFAZ (.gov.br)."
+        )
+
+    try:
+        addr_info = socket.getaddrinfo(hostname, None)
+        for info in addr_info:
+            resolved_ip = info[4][0]
+            ip_obj = ipaddress.ip_address(resolved_ip)
+            if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved:
+                raise NfceExtractionError("Destino de rede privado não permitido.")
+    except socket.gaierror:
+        # Se DNS falhar aqui, requests também tratará ou testes mockados passarão
+        pass
+
+    return url
+
+
+def _extract_taxes_from_text(text: str) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+    """Extrai tributos federais, estaduais, municipais e total de um texto de cupom/SEFAZ."""
+    fed = Decimal("0.00")
+    est = Decimal("0.00")
+    mun = Decimal("0.00")
+    tot = Decimal("0.00")
+
+    normalized = " ".join((text or "").split())
+
+    # Padrão IBPT discriminado em linha única:
+    # Ex: "Trib aprox R$: 4,12 Federal, 7,30 Estadual e 0,00 Municipal"
+    m_ibpt = re.search(
+        r"([\d.,]+)\s*Federal[,;\s]+(?:R\$\s*)?([\d.,]+)\s*Estadual(?:\s*(?:e|,)\s*(?:R\$\s*)?([\d.,]+)\s*Municipal)?",
+        normalized,
+        re.IGNORECASE,
+    )
+    if m_ibpt:
+        fed = parse_br_decimal(m_ibpt.group(1))
+        est = parse_br_decimal(m_ibpt.group(2))
+        if m_ibpt.group(3):
+            mun = parse_br_decimal(m_ibpt.group(3))
+
+    # Padrão com rótulo antes do valor: "Federal: R$ 4,12" / "Tributo Federal R$ 4,12"
+    if fed == Decimal("0.00"):
+        m_fed = re.search(r"Federal\s*[:=-]?\s*R?\$?\s*([\d.,]+)", normalized, re.IGNORECASE)
+        if m_fed:
+            fed = parse_br_decimal(m_fed.group(1))
+    if est == Decimal("0.00"):
+        m_est = re.search(r"Estadual\s*[:=-]?\s*R?\$?\s*([\d.,]+)", normalized, re.IGNORECASE)
+        if m_est:
+            est = parse_br_decimal(m_est.group(1))
+    if mun == Decimal("0.00"):
+        m_mun = re.search(r"Municipal\s*[:=-]?\s*R?\$?\s*([\d.,]+)", normalized, re.IGNORECASE)
+        if m_mun:
+            mun = parse_br_decimal(m_mun.group(1))
+
+    # Padrão total aproximado (Lei 12.741/2012 / SVRS / SP / MG)
+    for pat in (
+        r"Tributos?\s+Totais?\s+Incidentes[^:]*[:\s]+R?\$?\s*([\d.,]+)",
+        r"Valor\s+aproximado\s+dos\s+tributos[^:]*[:\s]+R?\$?\s*([\d.,]+)",
+        r"Informação\s+dos\s+Tributos\s+Totais[^:]*[:\s]+R?\$?\s*([\d.,]+)",
+        r"Total\s+(?:aproximado\s+)?(?:de\s+)?tributos[^:]*[:\s]+R?\$?\s*([\d.,]+)",
+        r"Trib\.?\s*aprox\.?\s*[:=]?\s*R?\$?\s*([\d.,]+)",
+    ):
+        m_tot = re.search(pat, normalized, re.IGNORECASE)
+        if m_tot:
+            candidate = parse_br_decimal(m_tot.group(1))
+            if candidate > tot:
+                tot = candidate
+
+    computed_tot = compute_tributo_total(fed, est, mun, tot)
+    return fed, est, mun, computed_tot
+
+
+def parse_nfce_xml(xml_content: str, url: str = "") -> dict[str, Any]:
+    """Faz parse de XML oficial da NFC-e (<nfeProc> ou <NFe>)."""
+    try:
+        root = ET.fromstring(xml_content)
+    except ET.ParseError as exc:
+        raise NfceExtractionError(f"XML da NFC-e inválido: {exc}") from exc
+
+    def _strip_ns(tag: str) -> str:
+        return tag.split("}", 1)[-1] if "}" in tag else tag
+
+    def _find_first(node: ET.Element, name: str) -> ET.Element | None:
+        for el in node.iter():
+            if _strip_ns(el.tag) == name:
+                return el
+        return None
+
+    def _find_text(node: ET.Element | None, name: str) -> str:
+        if node is None:
+            return ""
+        el = _find_first(node, name)
+        return (el.text or "").strip() if el is not None else ""
+
+    inf_nfe = _find_first(root, "infNFe")
+    if inf_nfe is None:
+        raise NfceExtractionError("Estrutura <infNFe> não encontrada no XML.")
+
+    chave = None
+    inf_id = inf_nfe.attrib.get("Id", "")
+    if inf_id:
+        chave = extract_chave_acesso(inf_id)
+    if not chave and url:
+        chave = extract_chave_acesso(url)
+
+    emit = _find_first(inf_nfe, "emit")
+    emitente_nome = _find_text(emit, "xNome") or _find_text(emit, "xFant")
+    emitente_cnpj = normalize_cnpj(_find_text(emit, "CNPJ"))
+
+    dh_emi = _find_text(_find_first(inf_nfe, "ide"), "dhEmi") or _find_text(
+        _find_first(inf_nfe, "ide"), "dEmi"
+    )
+    dt_emissao, date_str = parse_nfce_datetime(dh_emi)
+
+    icms_tot = _find_first(inf_nfe, "ICMSTot")
+    valor_total = parse_br_decimal(_find_text(icms_tot, "vNF"))
+    v_tot_trib = parse_br_decimal(_find_text(icms_tot, "vTotTrib"))
+
+    inf_cpl = _find_text(_find_first(inf_nfe, "infAdic"), "infCpl")
+    fed, est, mun, computed_tot = _extract_taxes_from_text(inf_cpl)
+    tributo_total = compute_tributo_total(fed, est, mun, max(v_tot_trib, computed_tot))
+
+    forma_pagamento = ""
+    det_pag = _find_first(inf_nfe, "detPag")
+    if det_pag is not None:
+        t_pag = _find_text(det_pag, "tPag")
+        forma_pagamento = PAYMENT_METHOD_MAP.get(t_pag, t_pag)
+
+    itens: list[dict[str, Any]] = []
+    for el in inf_nfe:
+        if _strip_ns(el.tag) == "det":
+            prod = _find_first(el, "prod")
+            if prod is None:
+                continue
+            itens.append(
+                {
+                    "descricao": _find_text(prod, "xProd"),
+                    "codigo": _find_text(prod, "cProd"),
+                    "quantidade": float(parse_br_decimal(_find_text(prod, "qCom") or "1")),
+                    "unidade": _find_text(prod, "uCom") or "UN",
+                    "valor_unitario": float(parse_br_decimal(_find_text(prod, "vUnCom"))),
+                    "valor_total": float(parse_br_decimal(_find_text(prod, "vProd"))),
+                }
+            )
+
+    category = infer_category_from_nfce(emitente_nome, itens)
+    return _finalize_nfce_payload(
+        {
+            "valor_total": valor_total,
+            "tributo_federal": fed,
+            "tributo_estadual": est,
+            "tributo_municipal": mun,
+            "tributo_total": tributo_total,
+            "emitente_nome": emitente_nome,
+            "emitente_cnpj": emitente_cnpj,
+            "data_emissao": dt_emissao.isoformat() if dt_emissao else date_str,
+            "date": date_str,
+            "chave_acesso": chave,
+            "forma_pagamento": forma_pagamento,
+            "itens": itens,
+            "nfce_url": url,
+            "category": category,
+            "source": "sefaz_xml",
+        }
+    )
+
+
+def parse_nfce_html(html_content: str, url: str = "") -> dict[str, Any]:
+    """Faz parse de páginas HTML dos portais SEFAZ NFC-e (SVRS/RS, SP, MG, RJ, PR, etc.)."""
+    soup = BeautifulSoup(html_content or "", "html.parser")
+    full_text = " ".join(soup.get_text(" ", strip=True).split())
+
+    # Emitente Nome
+    emitente_nome = ""
+    for selector in ("#u20", ".txtTopo", ".emitente", "div#conteudo .txtCenter b", "h4"):
+        el = soup.select_one(selector)
+        if el and el.get_text(strip=True):
+            candidate = " ".join(el.get_text(" ", strip=True).split())
+            if "CNPJ" not in candidate.upper() and len(candidate) > 2:
+                emitente_nome = candidate[:200]
+                break
+
+    # Emitente CNPJ
+    emitente_cnpj = ""
+    m_cnpj = re.search(r"CNPJ\s*:?\s*(\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2})", full_text, re.I)
+    if m_cnpj:
+        emitente_cnpj = normalize_cnpj(m_cnpj.group(1))
+
+    # Chave de acesso
+    chave = None
+    chave_el = soup.select_one(".chave")
+    if chave_el:
+        chave = extract_chave_acesso(chave_el.get_text(" ", strip=True))
+    if not chave:
+        chave = extract_chave_acesso(full_text) or extract_chave_acesso(url)
+
+    # Data de emissão
+    m_emi = re.search(
+        r"Emiss[ãa]o\s*:?\s*(\d{2}/\d{2}/\d{4}(?:\s+\d{2}:\d{2}(?::\d{2})?)?)",
+        full_text,
+        re.IGNORECASE,
+    )
+    dt_emissao, date_str = parse_nfce_datetime(m_emi.group(1) if m_emi else None)
+
+    # Valor total
+    valor_total = Decimal("0.00")
+    for sel in (".totalNumb.txtMax", "#totalNota .totalNumb", ".valorTotal"):
+        el = soup.select_one(sel)
+        if el:
+            val = parse_br_decimal(el.get_text(strip=True))
+            if val > Decimal("0.00"):
+                valor_total = val
+                break
+    if valor_total == Decimal("0.00"):
+        for pat in (
+            r"Valor\s+a\s+pagar\s*R?\$?\s*:?\s*([\d.,]+)",
+            r"Valor\s+total\s*R?\$?\s*:?\s*([\d.,]+)",
+        ):
+            m_val = re.search(pat, full_text, re.IGNORECASE)
+            if m_val:
+                valor_total = parse_br_decimal(m_val.group(1))
+                if valor_total > Decimal("0.00"):
+                    break
+
+    # Forma de pagamento
+    forma_pagamento = ""
+    tx_els = soup.select("label.tx, .tx")
+    for el in tx_els:
+        txt = " ".join(el.get_text(" ", strip=True).split())
+        if txt and "forma de pagamento" not in txt.lower():
+            forma_pagamento = txt[:80]
+            break
+    if not forma_pagamento:
+        m_pag = re.search(
+            r"Forma\s+de\s+pagamento\s*:?\s*([A-Za-zÀ-ú\s]+?)(?:\s+Valor\s+pago|\s+R\$|\s+\d|$)",
+            full_text,
+            re.IGNORECASE,
+        )
+        if m_pag:
+            forma_pagamento = m_pag.group(1).strip()[:80]
+
+    # Tributos (SVRS .txtObs ou regex no texto completo)
+    obs_text = " ".join(el.get_text(" ", strip=True) for el in soup.select(".txtObs, #infos"))
+    fed, est, mun, tributo_total = _extract_taxes_from_text(f"{obs_text} {full_text}")
+    if tributo_total == Decimal("0.00"):
+        obs_span = soup.select_one(".totalNumb.txtObs")
+        if obs_span:
+            tributo_total = parse_br_decimal(obs_span.get_text(strip=True))
+
+    # Itens (#tabResult tr)
+    itens: list[dict[str, Any]] = []
+    for row in soup.select("#tabResult tr"):
+        desc_el = row.select_one(".txtTit")
+        if not desc_el:
+            continue
+        desc = " ".join(desc_el.get_text(" ", strip=True).split())
+        cod_el = row.select_one(".RCod")
+        qtd_el = row.select_one(".Rqtd")
+        un_el = row.select_one(".RUN")
+        vun_el = row.select_one(".RvlUnit")
+        vtot_el = row.select_one(".valor")
+
+        qtd = parse_br_decimal(qtd_el.get_text(strip=True) if qtd_el else "1")
+        if qtd <= Decimal("0.00"):
+            qtd = Decimal("1.00")
+        v_unit = parse_br_decimal(vun_el.get_text(strip=True) if vun_el else "0")
+        v_tot = parse_br_decimal(vtot_el.get_text(strip=True) if vtot_el else "0")
+        codigo = ""
+        if cod_el:
+            m_cod = re.search(r"(\d+)", cod_el.get_text(strip=True))
+            codigo = m_cod.group(1) if m_cod else ""
+        unidade = "UN"
+        if un_el:
+            un_txt = un_el.get_text(strip=True).replace("UN:", "").strip()
+            if un_txt:
+                unidade = un_txt[:10]
+
+        itens.append(
+            {
+                "descricao": desc,
+                "codigo": codigo,
+                "quantidade": float(qtd),
+                "unidade": unidade,
+                "valor_unitario": float(v_unit),
+                "valor_total": float(v_tot),
+            }
+        )
+
+    category = infer_category_from_nfce(emitente_nome, itens)
+    return _finalize_nfce_payload(
+        {
+            "valor_total": valor_total,
+            "tributo_federal": fed,
+            "tributo_estadual": est,
+            "tributo_municipal": mun,
+            "tributo_total": tributo_total,
+            "emitente_nome": emitente_nome,
+            "emitente_cnpj": emitente_cnpj,
+            "data_emissao": dt_emissao.isoformat() if dt_emissao else date_str,
+            "date": date_str,
+            "chave_acesso": chave,
+            "forma_pagamento": forma_pagamento,
+            "itens": itens,
+            "nfce_url": url,
+            "category": category,
+            "source": "sefaz_html",
+        }
+    )
+
+
+def parse_nfce_text(raw_text: str) -> dict[str, Any]:
+    """Parser determinístico para texto colado ou OCR bruto de cupom fiscal."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise NfceExtractionError("Texto do cupom vazio.")
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    emitente_nome = ""
+    for ln in lines[:5]:
+        if "CNPJ" not in ln.upper() and "CUPOM" not in ln.upper() and "DANFE" not in ln.upper():
+            emitente_nome = ln[:200]
+            break
+
+    m_cnpj = re.search(r"CNPJ\s*:?\s*(\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2})", text, re.I)
+    emitente_cnpj = normalize_cnpj(m_cnpj.group(1)) if m_cnpj else ""
+
+    chave = extract_chave_acesso(text)
+    m_date = re.search(r"(\d{2}/\d{2}/\d{4}(?:\s+\d{2}:\d{2}(?::\d{2})?)?)", text)
+    dt_emissao, date_str = parse_nfce_datetime(m_date.group(1) if m_date else None)
+
+    valor_total = Decimal("0.00")
+    for pat in (
+        r"Valor\s+a\s+pagar\s*R?\$?\s*:?\s*([\d.,]+)",
+        r"Valor\s+total\s*R?\$?\s*:?\s*([\d.,]+)",
+        r"TOTAL\s*R?\$?\s*:?\s*([\d.,]+)",
+    ):
+        m_tot = re.search(pat, text, re.IGNORECASE)
+        if m_tot:
+            val = parse_br_decimal(m_tot.group(1))
+            if val > valor_total:
+                valor_total = val
+
+    fed, est, mun, tributo_total = _extract_taxes_from_text(text)
+
+    forma_pagamento = ""
+    for kw in ("Cartão de Crédito", "Cartão de Débito", "Pix", "Dinheiro", "Vale Alimentação"):
+        if kw.lower() in text.lower():
+            forma_pagamento = kw
+            break
+
+    category = infer_category_from_nfce(emitente_nome, [])
+    return _finalize_nfce_payload(
+        {
+            "valor_total": valor_total,
+            "tributo_federal": fed,
+            "tributo_estadual": est,
+            "tributo_municipal": mun,
+            "tributo_total": tributo_total,
+            "emitente_nome": emitente_nome,
+            "emitente_cnpj": emitente_cnpj,
+            "data_emissao": dt_emissao.isoformat() if dt_emissao else date_str,
+            "date": date_str,
+            "chave_acesso": chave,
+            "forma_pagamento": forma_pagamento,
+            "itens": [],
+            "nfce_url": "",
+            "category": category,
+            "source": "text_parser",
+        }
+    )
+
+
+def extract_nfce_from_url(url: str) -> dict[str, Any]:
+    """Consulta URL de QR Code da SEFAZ e extrai dados estruturados da NFC-e."""
+    safe_url = _validate_sefaz_url(url)
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 14; SM-A346M) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "pt-BR,pt;q=0.9",
+    }
+
+    try:
+        response = requests.get(
+            safe_url,
+            headers=headers,
+            timeout=NFCE_TIMEOUT_SECONDS,
+            allow_redirects=True,
+        )
+        response.raise_for_status()
+    except requests.exceptions.SSLError:
+        # Alguns portais estaduais da SEFAZ possuem cadeia ICP-Brasil incompleta no container
+        try:
+            response = requests.get(
+                safe_url,
+                headers=headers,
+                timeout=NFCE_TIMEOUT_SECONDS,
+                allow_redirects=True,
+                verify=False,  # noqa: S501
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise NfceExtractionError(f"Não foi possível consultar a SEFAZ: {exc}") from exc
+    except requests.RequestException as exc:
+        raise NfceExtractionError(f"Não foi possível consultar a SEFAZ: {exc}") from exc
+
+    body = response.text or ""
+    if "<nfeProc" in body or "<infNFe" in body:
+        return parse_nfce_xml(body, url=safe_url)
+
+    parsed = parse_nfce_html(body, url=safe_url)
+    if parsed["valor_total"] == "0.00" and _has_ai_credentials():
+        # Tenta enriquecer via IA caso o HTML estadual tenha layout não padrão
+        soup = BeautifulSoup(body, "html.parser")
+        plain = " ".join(soup.get_text(" ", strip=True).split())[:8000]
+        if plain:
+            try:
+                ai_parsed = extract_nfce_with_ai(text=plain, nfce_url=safe_url)
+                if not ai_parsed.get("chave_acesso") and parsed.get("chave_acesso"):
+                    ai_parsed["chave_acesso"] = parsed["chave_acesso"]
+                return ai_parsed
+            except NfceExtractionError:
+                pass
+    return parsed
+
+
+def _has_ai_credentials() -> bool:
+    return bool(
+        getattr(settings, "GEMINI_API_KEY", "")
+        or getattr(settings, "OPENAI_API_KEY", "")
+        or getattr(settings, "LOVABLE_API_KEY", "")
+    )
+
+
+def _strip_json_fences(raw: str) -> str:
+    txt = (raw or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt)
+        txt = re.sub(r"\s*```$", "", txt)
+    return txt.strip()
+
+
+def extract_nfce_with_ai(
+    *,
+    image_bytes: bytes | None = None,
+    mime_type: str = "image/jpeg",
+    text: str = "",
+    nfce_url: str = "",
+) -> dict[str, Any]:
+    """Extrai campos de NFC-e/print via LLM/Visão multimodal usando o provedor configurado."""
+    if image_bytes is not None:
+        if len(image_bytes) == 0:
+            raise NfceExtractionError("A imagem enviada está vazia.")
+        if len(image_bytes) > MAX_RECEIPT_IMAGE_BYTES:
+            raise NfceExtractionError("A imagem excede o limite de 10 MB.")
+        clean_mime = (mime_type or "image/jpeg").split(";")[0].strip().lower()
+        if clean_mime not in ALLOWED_RECEIPT_MIME_TYPES:
+            raise NfceExtractionError("Formato de imagem não suportado. Envie JPG, PNG ou WebP.")
+        mime_type = "image/jpeg" if clean_mime == "image/jpg" else clean_mime
+
+    prompt = (
+        "Extraia os dados fiscais deste cupom fiscal / NFC-e / print de comprovante brasileiro e responda "
+        "EXCLUSIVAMENTE com um JSON válido (sem markdown), com as chaves:\n"
+        "{\n"
+        '  "valor_total": number,\n'
+        '  "tributo_federal": number,\n'
+        '  "tributo_estadual": number,\n'
+        '  "tributo_municipal": number,\n'
+        '  "tributo_total": number,\n'
+        '  "emitente_nome": string,\n'
+        '  "emitente_cnpj": string,\n'
+        '  "data_emissao": "YYYY-MM-DDTHH:MM:SS" ou "YYYY-MM-DD",\n'
+        '  "chave_acesso": string (44 dígitos ou null),\n'
+        '  "forma_pagamento": string,\n'
+        '  "categoria": "alimentacao|transporte|moradia|saude|educacao|lazer|investimentos|outros",\n'
+        '  "confidence": "high" | "low",\n'
+        '  "confidence_reason": string,\n'
+        '  "itens": [{"descricao": string, "quantidade": number, "valor_unitario": number, "valor_total": number}]\n'
+        "}\n"
+        "Regras:\n"
+        "- Se o cupom trouxer apenas o total aproximado de tributos (Lei 12.741/IBPT) sem detalhar Federal/Estadual/Municipal, preencha os três com 0 e coloque o valor em tributo_total.\n"
+        "- Se trouxer Federal, Estadual e Municipal, informe cada um e some em tributo_total.\n"
+        "- Defina confidence=\"low\" se a imagem estiver cortada, borrada, ilegível ou sem valor total/estabelecimento claros; caso contrário, confidence=\"high\".\n"
+        "- Use 0 para valores numéricos não encontrados."
+    )
+    if text:
+        prompt += f"\n\nConteúdo do cupom:\n{text[:10000]}"
+
+    raw_json_str: str | None = None
+
+    lovable_key = getattr(settings, "LOVABLE_API_KEY", "")
+    openai_key = getattr(settings, "OPENAI_API_KEY", "")
+    gemini_key = getattr(settings, "GEMINI_API_KEY", "")
+    preferred = getattr(settings, "AI_PROVIDER", "ollama")
+
+    if (preferred == "gemini" and gemini_key) or (gemini_key and not lovable_key and not openai_key):
+        raw_json_str = _call_gemini_vision(gemini_key, prompt, image_bytes, mime_type)
+    elif lovable_key:
+        raw_json_str = _call_openai_compatible(
+            base_url="https://ai.gateway.lovable.dev/v1/chat/completions",
+            headers={"Authorization": f"Bearer {lovable_key}", "Lovable-API-Key": lovable_key},
+            model=getattr(settings, "AI_MODEL", "") or "openai/gpt-5.5",
+            prompt=prompt,
+            image_bytes=image_bytes,
+            mime_type=mime_type,
+        )
+    elif openai_key:
+        raw_json_str = _call_openai_compatible(
+            base_url="https://api.openai.com/v1/chat/completions",
+            headers={"Authorization": f"Bearer {openai_key}"},
+            model=getattr(settings, "AI_MODEL", "") or "gpt-4o-mini",
+            prompt=prompt,
+            image_bytes=image_bytes,
+            mime_type=mime_type,
+        )
+    elif text:
+        return parse_nfce_text(text)
+    else:
+        raise NfceExtractionError(
+            "Nenhum provedor multimodal de IA configurado no backend (GEMINI_API_KEY, OPENAI_API_KEY ou LOVABLE_API_KEY)."
+        )
+
+    try:
+        parsed = json.loads(_strip_json_fences(raw_json_str or ""))
+    except json.JSONDecodeError as exc:
+        if text:
+            return parse_nfce_text(text)
+        raise NfceExtractionError(f"Resposta da IA não retornou JSON válido: {exc}") from exc
+
+    return normalize_ai_nfce_dict(parsed, nfce_url=nfce_url, source="ai_vision" if image_bytes else "ai_text")
+
+
+def _call_openai_compatible(
+    *,
+    base_url: str,
+    headers: dict[str, str],
+    model: str,
+    prompt: str,
+    image_bytes: bytes | None,
+    mime_type: str,
+) -> str:
+    content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+    if image_bytes:
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime_type};base64,{b64}"},
+            }
+        )
+
+    resp = requests.post(
+        base_url,
+        headers={**headers, "Content-Type": "application/json"},
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": content}],
+            "temperature": 0,
+        },
+        timeout=30,
+    )
+    if resp.status_code >= 400:
+        raise NfceExtractionError(f"Provedor de IA retornou erro ({resp.status_code}).")
+    data = resp.json()
+    return data["choices"][0]["message"]["content"]
+
+
+def _call_gemini_vision(
+    api_key: str,
+    prompt: str,
+    image_bytes: bytes | None,
+    mime_type: str,
+) -> str:
+    model = getattr(settings, "AI_MODEL", "") or "gemini-2.5-flash"
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    if image_bytes:
+        parts.append(
+            {
+                "inline_data": {
+                    "mime_type": mime_type,
+                    "data": base64.b64encode(image_bytes).decode("ascii"),
+                }
+            }
+        )
+    resp = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
+        json={
+            "contents": [{"parts": parts}],
+            "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
+        },
+        timeout=30,
+    )
+    if resp.status_code >= 400:
+        raise NfceExtractionError(f"Gemini retornou erro ({resp.status_code}).")
+    data = resp.json()
+    return data["candidates"][0]["content"]["parts"][0]["text"]
+
+
+def normalize_ai_nfce_dict(
+    raw: dict[str, Any],
+    *,
+    nfce_url: str = "",
+    source: str = "ai",
+) -> dict[str, Any]:
+    """Normaliza o dicionário retornado pela IA/OCR para o contrato canônico do backend."""
+    valor_total = parse_br_decimal(raw.get("valor_total"))
+    fed = parse_br_decimal(raw.get("tributo_federal"))
+    est = parse_br_decimal(raw.get("tributo_estadual"))
+    mun = parse_br_decimal(raw.get("tributo_municipal"))
+    tot = compute_tributo_total(fed, est, mun, parse_br_decimal(raw.get("tributo_total")))
+
+    emitente_nome = str(raw.get("emitente_nome") or "").strip()[:200]
+    emitente_cnpj = normalize_cnpj(str(raw.get("emitente_cnpj") or ""))
+    dt_emissao, date_str = parse_nfce_datetime(raw.get("data_emissao"))
+    chave = extract_chave_acesso(str(raw.get("chave_acesso") or "")) or extract_chave_acesso(nfce_url)
+    forma_pagamento = str(raw.get("forma_pagamento") or "").strip()[:80]
+
+    raw_itens = raw.get("itens") if isinstance(raw.get("itens"), list) else []
+    itens: list[dict[str, Any]] = []
+    for item in raw_itens:
+        if not isinstance(item, dict):
+            continue
+        desc = str(item.get("descricao") or "").strip()
+        if not desc:
+            continue
+        itens.append(
+            {
+                "descricao": desc[:200],
+                "codigo": str(item.get("codigo") or "")[:40],
+                "quantidade": float(parse_br_decimal(item.get("quantidade") or 1)),
+                "unidade": str(item.get("unidade") or "UN")[:10],
+                "valor_unitario": float(parse_br_decimal(item.get("valor_unitario"))),
+                "valor_total": float(parse_br_decimal(item.get("valor_total"))),
+            }
+        )
+
+    cat = str(raw.get("categoria") or "").strip().lower()
+    if cat not in CATEGORY_SLUGS or cat == "salario":
+        cat = infer_category_from_nfce(emitente_nome, itens)
+
+    raw_conf = str(raw.get("confidence") or "").strip().lower()
+    confidence_reason = str(raw.get("confidence_reason") or "").strip()[:200]
+    if raw_conf == "low" or valor_total <= Decimal("0.00") or not emitente_nome:
+        confidence = "low"
+        if not confidence_reason:
+            confidence_reason = "Campos essenciais incompletos ou leitura incerta."
+    else:
+        confidence = "high"
+
+    return _finalize_nfce_payload(
+        {
+            "valor_total": valor_total,
+            "tributo_federal": fed,
+            "tributo_estadual": est,
+            "tributo_municipal": mun,
+            "tributo_total": tot,
+            "emitente_nome": emitente_nome,
+            "emitente_cnpj": emitente_cnpj,
+            "data_emissao": dt_emissao.isoformat() if dt_emissao else date_str,
+            "date": date_str,
+            "chave_acesso": chave,
+            "forma_pagamento": forma_pagamento,
+            "itens": itens,
+            "nfce_url": nfce_url,
+            "category": cat,
+            "source": source,
+            "confidence": confidence,
+            "confidence_reason": confidence_reason,
+        }
+    )
+
+
+def _finalize_nfce_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    valor_total = parse_br_decimal(payload.get("valor_total"))
+    emitente_nome = payload.get("emitente_nome") or ""
+    explicit_conf = str(payload.get("confidence") or "").lower()
+    if explicit_conf in {"high", "low"}:
+        confidence = explicit_conf
+    elif valor_total > Decimal("0.00") and emitente_nome.strip():
+        confidence = "high"
+    else:
+        confidence = "low"
+
+    return {
+        "valor_total": f"{valor_total:.2f}",
+        "tributo_federal": f"{parse_br_decimal(payload.get('tributo_federal')):.2f}",
+        "tributo_estadual": f"{parse_br_decimal(payload.get('tributo_estadual')):.2f}",
+        "tributo_municipal": f"{parse_br_decimal(payload.get('tributo_municipal')):.2f}",
+        "tributo_total": f"{parse_br_decimal(payload.get('tributo_total')):.2f}",
+        "emitente_nome": emitente_nome,
+        "emitente_cnpj": payload.get("emitente_cnpj") or "",
+        "data_emissao": payload.get("data_emissao"),
+        "date": payload.get("date") or timezone.localdate().isoformat(),
+        "chave_acesso": payload.get("chave_acesso") or None,
+        "forma_pagamento": payload.get("forma_pagamento") or "",
+        "itens": payload.get("itens") or [],
+        "nfce_url": payload.get("nfce_url") or "",
+        "category": payload.get("category") or "outros",
+        "source": payload.get("source") or "manual",
+        "confidence": confidence,
+        "confidence_reason": payload.get("confidence_reason") or "",
+    }

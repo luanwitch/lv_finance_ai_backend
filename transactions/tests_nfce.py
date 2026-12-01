@@ -1,0 +1,515 @@
+from datetime import date
+from decimal import Decimal
+from unittest.mock import MagicMock, patch
+
+from django.contrib.auth import get_user_model
+from django.core.cache import cache
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase, override_settings
+from rest_framework import status
+from rest_framework.test import APIClient
+
+from transactions.models import Transaction, compute_tributo_total
+from transactions.nfce_service import (
+    NfceExtractionError,
+    extract_chave_acesso,
+    extract_nfce_from_url,
+    parse_nfce_html,
+    parse_nfce_xml,
+)
+
+User = get_user_model()
+
+SAMPLE_CHAVE = "43261212345678000195650010000123451000123456"
+SAMPLE_SEFAZ_URL = (
+    f"https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx?p={SAMPLE_CHAVE}|2|1|1|ABCDEF"
+)
+
+SAMPLE_SVRS_HTML = f"""
+<html>
+  <body>
+    <div id="conteudo">
+      <div class="txtCenter">
+        <div id="u20" class="txtTopo">SUPERMERCADO BOM PRECO LTDA</div>
+        <div class="text">CNPJ: 12.345.678/0001-95</div>
+      </div>
+      <table id="tabResult">
+        <tr id="Item + 1">
+          <td>
+            <span class="txtTit">ARROZ TIPO 1 5KG</span>
+            <span class="RCod">(Código: 1001)</span>
+            <span class="Rqtd"><strong>Qtde.:</strong>2</span>
+            <span class="RUN"><strong>UN: </strong>PC</span>
+            <span class="RvlUnit"><strong>Vl. Unit.:</strong> 24,50</span>
+          </td>
+          <td class="txtRight"><span class="valor">49,00</span></td>
+        </tr>
+        <tr id="Item + 2">
+          <td>
+            <span class="txtTit">CAFE TORRADO 500G</span>
+            <span class="RCod">(Código: 2002)</span>
+            <span class="Rqtd"><strong>Qtde.:</strong>1</span>
+            <span class="RUN"><strong>UN: </strong>UN</span>
+            <span class="RvlUnit"><strong>Vl. Unit.:</strong> 18,90</span>
+          </td>
+          <td class="txtRight"><span class="valor">18,90</span></td>
+        </tr>
+      </table>
+      <div id="totalNota">
+        <div id="linhaTotal"><label>Valor total R$:</label><span class="totalNumb txtMax">67,90</span></div>
+        <div id="linhaForma"><label>Forma de pagamento:</label><label class="tx">Cartão de Crédito</label></div>
+        <div id="linhaTrib">
+          <label>Informação dos Tributos Totais Incidentes (Lei Federal 12.741/2012):</label>
+          <span class="totalNumb txtObs">14,25</span>
+        </div>
+      </div>
+      <div id="infos">
+        <div>Emissão: 01/12/2026 15:20:30</div>
+        <div>Trib aprox R$: 5,10 Federal, 8,15 Estadual e 1,00 Municipal - Fonte: IBPT</div>
+        <span class="chave">{SAMPLE_CHAVE}</span>
+      </div>
+    </div>
+  </body>
+</html>
+"""
+
+SAMPLE_HTML_TOTAL_ONLY = f"""
+<html>
+  <body>
+    <div class="txtTopo">PADARIA CENTRAL ME</div>
+    <div>CNPJ: 98.765.432/0001-10</div>
+    <div>Emissão: 01/12/2026 08:10:00</div>
+    <div id="totalNota">
+      <span class="totalNumb txtMax">32,50</span>
+      <label class="tx">Pix</label>
+      <span class="totalNumb txtObs">5,40</span>
+    </div>
+    <div class="chave">{SAMPLE_CHAVE}</div>
+  </body>
+</html>
+"""
+
+SAMPLE_XML = f"""<?xml version="1.0" encoding="UTF-8"?>
+<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
+  <NFe>
+    <infNFe Id="NFe{SAMPLE_CHAVE}" versao="4.00">
+      <ide><dhEmi>2026-12-01T10:15:00-03:00</dhEmi></ide>
+      <emit><CNPJ>12345678000195</CNPJ><xNome>FARMACIA SAUDE LTDA</xNome></emit>
+      <det nItem="1">
+        <prod>
+          <cProd>7891</cProd>
+          <xProd>VITAMINA C 1G</xProd>
+          <qCom>1.0000</qCom>
+          <uCom>CX</uCom>
+          <vUnCom>29.90</vUnCom>
+          <vProd>29.90</vProd>
+        </prod>
+      </det>
+      <total>
+        <ICMSTot>
+          <vNF>29.90</vNF>
+          <vTotTrib>6.30</vTotTrib>
+        </ICMSTot>
+      </total>
+      <pag><detPag><tPag>17</tPag><vPag>29.90</vPag></detPag></pag>
+      <infAdic><infCpl>Trib aprox R$: 2,10 Federal, 4,20 Estadual e 0,00 Municipal</infCpl></infAdic>
+    </infNFe>
+  </NFe>
+</nfeProc>
+"""
+
+
+class NfceParserUnitTests(TestCase):
+    def test_compute_tributo_total_ibpt_sum_and_total_only(self):
+        self.assertEqual(
+            compute_tributo_total("5.10", "8.15", "1.00", "0.00"),
+            Decimal("14.25"),
+        )
+        self.assertEqual(
+            compute_tributo_total("0.00", "0.00", "0.00", "5.40"),
+            Decimal("5.40"),
+        )
+        # Se breakdown soma mais que total explícito parcial, prevalece soma dos componentes
+        self.assertEqual(
+            compute_tributo_total("4.00", "6.00", "1.00", "10.00"),
+            Decimal("11.00"),
+        )
+
+    def test_extract_chave_acesso_from_sefaz_url(self):
+        self.assertEqual(extract_chave_acesso(SAMPLE_SEFAZ_URL), SAMPLE_CHAVE)
+
+    def test_parse_nfce_html_with_ibpt_breakdown(self):
+        data = parse_nfce_html(SAMPLE_SVRS_HTML, url=SAMPLE_SEFAZ_URL)
+        self.assertEqual(data["valor_total"], "67.90")
+        self.assertEqual(data["tributo_federal"], "5.10")
+        self.assertEqual(data["tributo_estadual"], "8.15")
+        self.assertEqual(data["tributo_municipal"], "1.00")
+        self.assertEqual(data["tributo_total"], "14.25")
+        self.assertEqual(data["emitente_nome"], "SUPERMERCADO BOM PRECO LTDA")
+        self.assertEqual(data["emitente_cnpj"], "12345678000195")
+        self.assertEqual(data["chave_acesso"], SAMPLE_CHAVE)
+        self.assertEqual(data["forma_pagamento"], "Cartão de Crédito")
+        self.assertEqual(data["date"], "2026-12-01")
+        self.assertEqual(data["category"], "alimentacao")
+        self.assertEqual(len(data["itens"]), 2)
+        self.assertEqual(data["itens"][0]["descricao"], "ARROZ TIPO 1 5KG")
+
+    def test_parse_nfce_html_total_only_without_breakdown(self):
+        data = parse_nfce_html(SAMPLE_HTML_TOTAL_ONLY, url=SAMPLE_SEFAZ_URL)
+        self.assertEqual(data["valor_total"], "32.50")
+        self.assertEqual(data["tributo_federal"], "0.00")
+        self.assertEqual(data["tributo_estadual"], "0.00")
+        self.assertEqual(data["tributo_municipal"], "0.00")
+        self.assertEqual(data["tributo_total"], "5.40")
+        self.assertEqual(data["forma_pagamento"], "Pix")
+        self.assertEqual(data["category"], "alimentacao")
+
+    def test_parse_nfce_xml(self):
+        data = parse_nfce_xml(SAMPLE_XML)
+        self.assertEqual(data["valor_total"], "29.90")
+        self.assertEqual(data["tributo_federal"], "2.10")
+        self.assertEqual(data["tributo_estadual"], "4.20")
+        self.assertEqual(data["tributo_total"], "6.30")
+        self.assertEqual(data["emitente_nome"], "FARMACIA SAUDE LTDA")
+        self.assertEqual(data["forma_pagamento"], "Pix")
+        self.assertEqual(data["category"], "saude")
+        self.assertEqual(len(data["itens"]), 1)
+
+    def test_extract_nfce_rejects_private_or_non_sefaz_url(self):
+        with self.assertRaises(NfceExtractionError):
+            extract_nfce_from_url("http://127.0.0.1:8000/secret")
+        with self.assertRaises(NfceExtractionError):
+            extract_nfce_from_url("https://example.com/nfce")
+
+
+class NfceApiTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            email="nfce@lvfinance.ia",
+            password="strongpassword123",
+        )
+        self.client.force_authenticate(user=self.user)
+        self.extract_url = "/api/transactions/nfce/extract/"
+        self.import_url = "/api/transactions/nfce/import/"
+        self.import_receipt_url = "/api/transactions/import-receipt/"
+        self.tx_url = "/api/transactions/transactions/"
+        cache.clear()
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_extract_nfce_requires_auth(self):
+        self.client.force_authenticate(user=None)
+        res = self.client.post(self.extract_url, {"url": SAMPLE_SEFAZ_URL}, format="json")
+        self.assertEqual(res.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    @patch("transactions.nfce_service.socket.getaddrinfo")
+    @patch("transactions.nfce_service.requests.get")
+    def test_extract_nfce_from_sefaz_url_endpoint(self, mock_get, mock_dns):
+        mock_dns.return_value = [(2, 1, 6, "", ("200.198.128.10", 0))]
+        mock_resp = MagicMock()
+        mock_resp.text = SAMPLE_SVRS_HTML
+        mock_resp.raise_for_status.return_value = None
+        mock_get.return_value = mock_resp
+
+        res = self.client.post(
+            self.extract_url,
+            {"url": SAMPLE_SEFAZ_URL},
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["valor_total"], "67.90")
+        self.assertEqual(res.data["tributo_total"], "14.25")
+        self.assertEqual(res.data["emitente_nome"], "SUPERMERCADO BOM PRECO LTDA")
+        self.assertFalse(res.data["already_imported"])
+
+    @override_settings(GEMINI_API_KEY="fake-gemini-key", AI_PROVIDER="gemini")
+    @patch("transactions.nfce_service.requests.post")
+    def test_extract_nfce_from_image_with_ai(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"valor_total": 120.50, "tributo_federal": 10.00, '
+                                    '"tributo_estadual": 15.20, "tributo_municipal": 0, '
+                                    '"tributo_total": 0, "emitente_nome": "POSTO MODELO", '
+                                    '"emitente_cnpj": "11.222.333/0001-44", '
+                                    '"data_emissao": "2026-12-01T14:00:00", '
+                                    f'"chave_acesso": "{SAMPLE_CHAVE}", '
+                                    '"forma_pagamento": "Pix", "categoria": "transporte", '
+                                    '"itens": [{"descricao": "Gasolina Comum", "quantidade": 20, "valor_unitario": 6.025, "valor_total": 120.50}]}'
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = mock_resp
+
+        res = self.client.post(
+            self.extract_url,
+            {"image_base64": "data:image/jpeg;base64,aGVsbG8="},
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["valor_total"], "120.50")
+        self.assertEqual(res.data["tributo_total"], "25.20")
+        self.assertEqual(res.data["category"], "transporte")
+        self.assertEqual(res.data["emitente_cnpj"], "11222333000144")
+
+    def test_import_nfce_persists_fields_and_prevents_duplicate_chave_per_user(self):
+        payload = {
+            "valor_total": "67.90",
+            "tributo_federal": "5.10",
+            "tributo_estadual": "8.15",
+            "tributo_municipal": "1.00",
+            "emitente_nome": "SUPERMERCADO BOM PRECO LTDA",
+            "emitente_cnpj": "12.345.678/0001-95",
+            "data_emissao": "2026-12-01T15:20:30",
+            "date": "2026-12-01",
+            "chave_acesso": SAMPLE_CHAVE,
+            "forma_pagamento": "Cartão de Crédito",
+            "category": "alimentacao",
+            "itens": [
+                {
+                    "descricao": "ARROZ TIPO 1 5KG",
+                    "quantidade": 2,
+                    "valor_unitario": 24.5,
+                    "valor_total": 49.0,
+                }
+            ],
+            "nfce_url": SAMPLE_SEFAZ_URL,
+        }
+
+        res1 = self.client.post(self.import_url, payload, format="json")
+        self.assertEqual(res1.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res1.data["amount"], "67.90")
+        self.assertEqual(res1.data["valor_total"], "67.90")
+        self.assertEqual(res1.data["tributo_total"], "14.25")
+        self.assertEqual(res1.data["chave_acesso"], SAMPLE_CHAVE)
+        self.assertEqual(len(res1.data["itens"]), 1)
+
+        # Duplicata para o mesmo usuário deve falhar com 400
+        res_dup = self.client.post(self.import_url, payload, format="json")
+        self.assertEqual(res_dup.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("chave_acesso", res_dup.data)
+
+        # Outro usuário pode importar a mesma chave de acesso normalmente
+        other = User.objects.create_user(
+            email="other-nfce@lvfinance.ia",
+            password="strongpassword123",
+        )
+        other_client = APIClient()
+        other_client.force_authenticate(user=other)
+        res_other = other_client.post(self.import_url, payload, format="json")
+        self.assertEqual(res_other.status_code, status.HTTP_201_CREATED)
+
+    def test_summary_aggregates_accumulated_taxes_and_expenses(self):
+        today = date.today().isoformat()
+        self.client.post(
+            self.import_url,
+            {
+                "valor_total": "100.00",
+                "tributo_federal": "10.00",
+                "tributo_estadual": "12.00",
+                "tributo_municipal": "3.00",
+                "emitente_nome": "Mercado A",
+                "date": today,
+                "chave_acesso": "1" * 44,
+                "category": "alimentacao",
+            },
+            format="json",
+        )
+        # Nota sem detalhamento por esfera (apenas tributo_total aproximado)
+        self.client.post(
+            self.import_url,
+            {
+                "valor_total": "50.00",
+                "tributo_total": "7.50",
+                "emitente_nome": "Padaria B",
+                "date": today,
+                "chave_acesso": "2" * 44,
+                "category": "alimentacao",
+            },
+            format="json",
+        )
+        # Transação manual sem NFC-e continua funcionando sem erros
+        self.client.post(
+            self.tx_url,
+            {
+                "title": "Lanche manual",
+                "amount": "20.00",
+                "type": "expense",
+                "category": "alimentacao",
+                "date": today,
+            },
+            format="json",
+        )
+
+        res = self.client.get(f"{self.tx_url}summary/")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(Decimal(str(res.data["expense"])), Decimal("170.00"))
+        self.assertEqual(Decimal(str(res.data["tributo_federal"])), Decimal("10.00"))
+        self.assertEqual(Decimal(str(res.data["tributo_estadual"])), Decimal("12.00"))
+        self.assertEqual(Decimal(str(res.data["tributo_municipal"])), Decimal("3.00"))
+        self.assertEqual(Decimal(str(res.data["tributo_total"])), Decimal("32.50"))
+        self.assertEqual(res.data["nfce_count"], 2)
+
+        # Filtro de summary por mês (?month=YYYY-MM)
+        month_str = today[:7]
+        res_month = self.client.get(f"{self.tx_url}summary/?month={month_str}")
+        self.assertEqual(res_month.status_code, status.HTTP_200_OK)
+        self.assertEqual(Decimal(str(res_month.data["tributo_total"])), Decimal("32.50"))
+
+    def test_transaction_list_avoids_n_plus_one_on_category_fk(self):
+        from categories.models import Category
+
+        for i in range(6):
+            cat = Category.objects.create(
+                user=self.user,
+                name=f"Categoria {i}",
+                icon="📦",
+                type="expense",
+            )
+            Transaction.objects.create(
+                user=self.user,
+                title=f"Tx {i}",
+                amount=Decimal("10.00"),
+                category="",
+                category_fk=cat,
+                type=Transaction.TYPE_EXPENSE,
+                date=date.today(),
+            )
+
+        with self.assertNumQueries(1):
+            res = self.client.get(self.tx_url)
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            self.assertEqual(len(res.data), 6)
+
+    @override_settings(GEMINI_API_KEY="fake-gemini-key", AI_PROVIDER="gemini")
+    @patch("transactions.nfce_service.requests.post")
+    def test_import_receipt_multipart_high_confidence_auto_saves(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"valor_total": 89.90, "tributo_federal": 6.10, '
+                                    '"tributo_estadual": 10.40, "tributo_municipal": 0, '
+                                    '"tributo_total": 16.50, "emitente_nome": "MERCADO DO BAIRRO", '
+                                    '"emitente_cnpj": "12345678000195", '
+                                    '"data_emissao": "2026-12-01T18:00:00", '
+                                    f'"chave_acesso": "{SAMPLE_CHAVE}", '
+                                    '"forma_pagamento": "Pix", "categoria": "alimentacao", '
+                                    '"confidence": "high", "itens": []}'
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = mock_resp
+
+        img = SimpleUploadedFile("cupom.jpg", b"fake-jpeg-bytes", content_type="image/jpeg")
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image": img, "auto_save": "true"},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res.data["saved"])
+        self.assertEqual(res.data["confidence"], "high")
+        self.assertEqual(res.data["transaction"]["title"], "MERCADO DO BAIRRO")
+        self.assertEqual(res.data["transaction"]["amount"], "89.90")
+        self.assertEqual(res.data["transaction"]["tributo_total"], "16.50")
+        self.assertEqual(Transaction.objects.filter(user=self.user).count(), 1)
+
+    @override_settings(GEMINI_API_KEY="fake-gemini-key", AI_PROVIDER="gemini")
+    @patch("transactions.nfce_service.requests.post")
+    def test_import_receipt_low_confidence_returns_preview_without_saving(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"valor_total": 45.00, "tributo_federal": 0, '
+                                    '"tributo_estadual": 0, "tributo_municipal": 0, '
+                                    '"tributo_total": 0, "emitente_nome": "", '
+                                    '"emitente_cnpj": "", "data_emissao": null, '
+                                    '"chave_acesso": null, "forma_pagamento": "", '
+                                    '"categoria": "outros", "confidence": "low", '
+                                    '"confidence_reason": "Foto cortada na parte superior", "itens": []}'
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = mock_resp
+
+        img = SimpleUploadedFile("borrado.jpg", b"fake-jpeg-bytes", content_type="image/jpeg")
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image": img, "auto_save": "true"},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertFalse(res.data["saved"])
+        self.assertEqual(res.data["confidence"], "low")
+        self.assertIsNone(res.data["transaction"])
+        self.assertEqual(Transaction.objects.filter(user=self.user).count(), 0)
+
+    @override_settings(GEMINI_API_KEY="fake-gemini-key", AI_PROVIDER="gemini")
+    @patch("transactions.nfce_service.requests.post")
+    def test_import_receipt_auto_save_false_returns_preview(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"valor_total": 55.00, "tributo_federal": 2.00, '
+                                    '"tributo_estadual": 4.00, "tributo_municipal": 0, '
+                                    '"tributo_total": 6.00, "emitente_nome": "FARMACIA VIDA", '
+                                    '"emitente_cnpj": "", "data_emissao": "2026-12-01", '
+                                    '"chave_acesso": null, "forma_pagamento": "Dinheiro", '
+                                    '"categoria": "saude", "confidence": "high", "itens": []}'
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = mock_resp
+
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image_base64": "data:image/jpeg;base64,aGVsbG8=", "auto_save": False},
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertFalse(res.data["saved"])
+        self.assertEqual(res.data["confidence"], "high")
+        self.assertEqual(res.data["extracted"]["emitente_nome"], "FARMACIA VIDA")
+        self.assertEqual(Transaction.objects.filter(user=self.user).count(), 0)

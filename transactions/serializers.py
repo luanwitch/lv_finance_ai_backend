@@ -1,11 +1,43 @@
+from decimal import Decimal
+
 from rest_framework import serializers
 
 from .categories import CATEGORY_MAP, CATEGORY_SLUGS
-from .models import Transaction
+from .models import Transaction, compute_tributo_total
+from .nfce_service import (
+    extract_chave_acesso,
+    normalize_cnpj,
+    parse_br_decimal,
+    parse_nfce_datetime,
+)
+
+
+class FlexibleDateTimeField(serializers.DateTimeField):
+    """Aceita ISO-8601 completo, YYYY-MM-DD ou formatos brasileiros DD/MM/YYYY."""
+
+    def to_internal_value(self, value):
+        if value in (None, ""):
+            return None
+        try:
+            return super().to_internal_value(value)
+        except serializers.ValidationError:
+            dt, _ = parse_nfce_datetime(str(value))
+            if dt is not None:
+                return dt
+            raise
 
 
 class TransactionSerializer(serializers.ModelSerializer):
     category_detail = serializers.SerializerMethodField()
+    amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
+    title = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    data_emissao = FlexibleDateTimeField(required=False, allow_null=True)
+    chave_acesso = serializers.CharField(
+        max_length=60,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
 
     class Meta:
         model = Transaction
@@ -19,6 +51,18 @@ class TransactionSerializer(serializers.ModelSerializer):
             "type",
             "date",
             "description",
+            "valor_total",
+            "tributo_federal",
+            "tributo_estadual",
+            "tributo_municipal",
+            "tributo_total",
+            "emitente_nome",
+            "emitente_cnpj",
+            "data_emissao",
+            "chave_acesso",
+            "forma_pagamento",
+            "itens",
+            "nfce_url",
             "created_at",
             "updated_at",
         )
@@ -33,8 +77,82 @@ class TransactionSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 "O valor deve ser maior que zero."
             )
-
         return value
+
+    def validate_valor_total(self, value):
+        if value is not None and value <= 0:
+            raise serializers.ValidationError(
+                "O valor total deve ser maior que zero."
+            )
+        return value
+
+    def _validate_non_negative_tax(self, value, label: str):
+        if value is not None and value < 0:
+            raise serializers.ValidationError(
+                f"O {label} não pode ser negativo."
+            )
+        return value
+
+    def validate_tributo_federal(self, value):
+        return self._validate_non_negative_tax(value, "tributo federal")
+
+    def validate_tributo_estadual(self, value):
+        return self._validate_non_negative_tax(value, "tributo estadual")
+
+    def validate_tributo_municipal(self, value):
+        return self._validate_non_negative_tax(value, "tributo municipal")
+
+    def validate_tributo_total(self, value):
+        return self._validate_non_negative_tax(value, "total de tributos")
+
+    def validate_emitente_cnpj(self, value):
+        return normalize_cnpj(value)
+
+    def validate_chave_acesso(self, value):
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        if not cleaned:
+            return None
+        extracted = extract_chave_acesso(cleaned)
+        normalized = extracted or cleaned
+        request = self.context.get("request")
+        if request is not None and request.user and request.user.is_authenticated:
+            qs = Transaction.objects.filter(
+                user=request.user,
+                chave_acesso=normalized,
+            )
+            if self.instance is not None:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError(
+                    "Esta NFC-e já foi importada anteriormente."
+                )
+        return normalized
+
+    def validate_itens(self, value):
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise serializers.ValidationError("Os itens devem ser uma lista.")
+        normalized = []
+        for item in value:
+            if not isinstance(item, dict):
+                raise serializers.ValidationError("Cada item deve ser um objeto.")
+            desc = str(item.get("descricao") or item.get("description") or "").strip()
+            if not desc:
+                continue
+            normalized.append(
+                {
+                    "descricao": desc[:200],
+                    "codigo": str(item.get("codigo") or "")[:40],
+                    "quantidade": float(parse_br_decimal(item.get("quantidade") or 1)),
+                    "unidade": str(item.get("unidade") or "UN")[:10],
+                    "valor_unitario": float(parse_br_decimal(item.get("valor_unitario") or 0)),
+                    "valor_total": float(parse_br_decimal(item.get("valor_total") or 0)),
+                }
+            )
+        return normalized
 
     def validate_category(self, value):
         slug = (value or "").strip().lower()
@@ -57,6 +175,71 @@ class TransactionSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Categoria invalida.")
 
         return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+
+        amount = attrs.get("amount")
+        valor_total = attrs.get("valor_total")
+
+        if self.instance is None:
+            if amount is None and valor_total is not None:
+                attrs["amount"] = valor_total
+            elif amount is not None and valor_total is None and (
+                attrs.get("chave_acesso")
+                or attrs.get("emitente_nome")
+                or attrs.get("tributo_total")
+                or attrs.get("tributo_federal")
+                or attrs.get("tributo_estadual")
+                or attrs.get("tributo_municipal")
+            ):
+                attrs["valor_total"] = amount
+            elif amount is None and valor_total is None:
+                raise serializers.ValidationError(
+                    {"amount": ["Este campo é obrigatório."]}
+                )
+
+            if not (attrs.get("title") or "").strip():
+                fallback_title = (attrs.get("emitente_nome") or "").strip()
+                if fallback_title:
+                    attrs["title"] = fallback_title[:150]
+                else:
+                    raise serializers.ValidationError(
+                        {"title": ["Este campo é obrigatório."]}
+                    )
+        else:
+            if valor_total is not None and amount is None:
+                attrs["amount"] = valor_total
+            elif amount is not None and valor_total is None and self.instance.valor_total is not None:
+                attrs["valor_total"] = amount
+
+        # Recalcula tributo_total de forma consistente sempre que campos fiscais forem enviados
+        tax_keys = {
+            "tributo_federal",
+            "tributo_estadual",
+            "tributo_municipal",
+            "tributo_total",
+        }
+        if any(k in attrs for k in tax_keys):
+            fed = attrs.get(
+                "tributo_federal",
+                self.instance.tributo_federal if self.instance else Decimal("0.00"),
+            )
+            est = attrs.get(
+                "tributo_estadual",
+                self.instance.tributo_estadual if self.instance else Decimal("0.00"),
+            )
+            mun = attrs.get(
+                "tributo_municipal",
+                self.instance.tributo_municipal if self.instance else Decimal("0.00"),
+            )
+            tot = attrs.get(
+                "tributo_total",
+                self.instance.tributo_total if self.instance else Decimal("0.00"),
+            )
+            attrs["tributo_total"] = compute_tributo_total(fed, est, mun, tot)
+
+        return attrs
 
     def create(self, validated_data):
         user = validated_data.get("user")
@@ -106,3 +289,26 @@ class TransactionSerializer(serializers.ModelSerializer):
             "color": category.color,
             "type": category.type,
         }
+
+
+class NfceExtractSerializer(serializers.Serializer):
+    url = serializers.URLField(max_length=600, required=False, allow_blank=True)
+    text = serializers.CharField(required=False, allow_blank=True)
+    image_base64 = serializers.CharField(required=False, allow_blank=True)
+    mime_type = serializers.CharField(max_length=60, required=False, default="image/jpeg")
+
+    def validate(self, attrs):
+        url = (attrs.get("url") or "").strip()
+        text = (attrs.get("text") or "").strip()
+        image_b64 = (attrs.get("image_base64") or "").strip()
+        request = self.context.get("request")
+        has_file = bool(request and request.FILES.get("image"))
+        if not any([url, text, image_b64, has_file]):
+            raise serializers.ValidationError(
+                "Informe a URL do QR Code, uma imagem do cupom ou o texto da NFC-e."
+            )
+        return attrs
+
+
+class ImportReceiptSerializer(NfceExtractSerializer):
+    auto_save = serializers.BooleanField(required=False, default=True)
