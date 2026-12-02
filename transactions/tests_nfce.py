@@ -942,6 +942,174 @@ class NfceApiTests(TestCase):
         self.assertEqual(res.data["transaction"]["title"], "MERCADO GROQ")
         self.assertIn("api.groq.com/openai/v1/chat/completions", mock_post.call_args_list[1].args[0])
 
+    @override_settings(
+        AI_PROVIDER="groq",
+        AI_MODEL="",
+        NFCE_VISION_MODEL="",
+        GROQ_VISION_MODEL="",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_groq_404_model_unavailable_falls_back_to_next_candidate_model(self, mock_post):
+        groq_404 = MagicMock()
+        groq_404.status_code = 404
+        groq_404.json.return_value = {
+            "error": {
+                "message": "The model meta-llama/llama-4-maverick-17b-128e-instruct does not exist or you do not have access to it."
+            }
+        }
+
+        groq_ok = MagicMock()
+        groq_ok.status_code = 200
+        groq_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"emitente_nome":"MERCADO QWEN GROQ","valor_total":82.40,"data_emissao":"2026-12-01","confidence":"high"}'
+                    }
+                }
+            ]
+        }
+        mock_post.side_effect = [groq_404, groq_ok]
+
+        png_magic = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image": SimpleUploadedFile("p.png", png_magic, content_type="image/png"), "auto_save": "true"},
+            format="multipart",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res.data["saved"])
+        self.assertEqual(res.data["transaction"]["title"], "MERCADO QWEN GROQ")
+        self.assertEqual(mock_post.call_count, 2)
+        first_model = mock_post.call_args_list[0].kwargs["json"]["model"]
+        second_model = mock_post.call_args_list[1].kwargs["json"]["model"]
+        self.assertEqual(first_model, "meta-llama/llama-4-maverick-17b-128e-instruct")
+        self.assertEqual(second_model, "qwen/qwen3.8-27b")
+
+    @override_settings(
+        AI_PROVIDER="groq",
+        AI_MODEL="",
+        NFCE_VISION_MODEL="",
+        GROQ_VISION_MODEL="",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="sk-or-v1-test",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.get")
+    @patch("transactions.nfce_service.requests.post")
+    def test_groq_all_models_404_falls_back_to_openrouter(self, mock_post, mock_get):
+        groq_404 = MagicMock()
+        groq_404.status_code = 404
+        groq_404.json.return_value = {"error": {"message": "The model does not exist."}}
+
+        models_resp = MagicMock()
+        models_resp.status_code = 200
+        models_resp.json.return_value = {"data": [{"id": "llama-3.3-70b-versatile"}]}
+        mock_get.return_value = models_resp
+
+        openrouter_ok = MagicMock()
+        openrouter_ok.status_code = 200
+        openrouter_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"emitente_nome":"MERCADO OPENROUTER","valor_total":31.50,"data_emissao":"2026-12-01","confidence":"high"}'
+                    }
+                }
+            ]
+        }
+
+        # 5 modelos estáticos da Groq falham com 404 -> descoberta não encontra visão extra -> cai para OpenRouter
+        mock_post.side_effect = [groq_404, groq_404, groq_404, groq_404, groq_404, openrouter_ok]
+
+        png_magic = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image": SimpleUploadedFile("p.png", png_magic, content_type="image/png"), "auto_save": "true"},
+            format="multipart",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data["transaction"]["title"], "MERCADO OPENROUTER")
+        self.assertIn("openrouter.ai/api/v1/chat/completions", mock_post.call_args_list[-1].args[0])
+        self.assertEqual(mock_post.call_args_list[-1].kwargs["json"]["model"], "openrouter/free")
+
+    @override_settings(
+        AI_PROVIDER="groq",
+        AI_MODEL="",
+        NFCE_VISION_MODEL="",
+        GROQ_VISION_MODEL="",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.get")
+    @patch("transactions.nfce_service.requests.post")
+    def test_groq_static_candidates_404_discovers_live_groq_vision_model(self, mock_post, mock_get):
+        groq_404 = MagicMock()
+        groq_404.status_code = 404
+        groq_404.json.return_value = {"error": {"message": "The model does not exist."}}
+
+        models_resp = MagicMock()
+        models_resp.status_code = 200
+        models_resp.json.return_value = {
+            "data": [
+                {"id": "whisper-large-v3"},
+                {"id": "qwen/qwen2.5-vl-32b-instruct"},
+            ]
+        }
+        mock_get.return_value = models_resp
+
+        discovered_ok = MagicMock()
+        discovered_ok.status_code = 200
+        discovered_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"emitente_nome":"PADARIA LIVE DISCOVERY","valor_total":19.90,"data_emissao":"2026-12-01","confidence":"high"}'
+                    }
+                }
+            ]
+        }
+        mock_post.side_effect = [groq_404, groq_404, groq_404, groq_404, groq_404, discovered_ok]
+
+        png_magic = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image": SimpleUploadedFile("p.png", png_magic, content_type="image/png"), "auto_save": "true"},
+            format="multipart",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data["transaction"]["title"], "PADARIA LIVE DISCOVERY")
+        self.assertEqual(mock_post.call_args_list[-1].kwargs["json"]["model"], "qwen/qwen2.5-vl-32b-instruct")
+
+    @override_settings(
+        AI_PROVIDER="groq",
+        GROQ_VISION_MODEL="qwen/qwen3.8-27b",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    def test_health_exposes_groq_vision_model_override(self):
+        res = self.client.get("/health/")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        payload = res.json()
+        self.assertEqual(payload["active_ai_provider"], "groq")
+        self.assertEqual(payload["vision_model"], "qwen/qwen3.8-27b")
+
 
 
 

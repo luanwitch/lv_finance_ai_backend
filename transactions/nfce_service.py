@@ -911,42 +911,118 @@ def _is_valid_gemini_model(model_name: str) -> bool:
     return not any(token in lowered for token in RETIRED_GEMINI_MODEL_TOKENS)
 
 
-def _resolve_vision_model(provider: str) -> str:
-    explicit_nfce_model = (getattr(settings, "NFCE_VISION_MODEL", "") or "").strip()
-    configured = (getattr(settings, "AI_MODEL", "") or "").strip()
+GROQ_VISION_FALLBACK_MODELS: tuple[str, ...] = (
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "qwen/qwen3.8-27b",
+    "qwen/qwen3.6-27b",
+    "llama-3.2-90b-vision-preview",
+    "llama-3.2-11b-vision-preview",
+)
+OPENROUTER_VISION_FALLBACK_MODELS: tuple[str, ...] = (
+    "openrouter/free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-3-27b-it:free",
+    "qwen/qwen3.8-27b:free",
+)
+_GROQ_LIVE_DISCOVERY_PRIORITY: tuple[str, ...] = (
+    "llama-4-maverick",
+    "qwen3.8",
+    "qwen3.6",
+    "qwen2.5-vl",
+    "vision",
+    "llama-4-scout",
+    "llama-4",
+)
+
+
+class _ModelUnavailableError(NfceExtractionError):
+    """Indica que o modelo solicitado não existe, foi descontinuado ou está indisponível para a conta."""
+
+
+def _is_model_unavailable_error(status_code: int, detail: str = "") -> bool:
+    lowered = (detail or "").lower()
+    if status_code == 404:
+        return True
+    return any(
+        token in lowered
+        for token in (
+            "does not exist",
+            "do not have access",
+            "model_not_found",
+            "model not found",
+            "model_decommissioned",
+            "decommissioned",
+            "no endpoints found",
+            "not a valid model",
+        )
+    )
+
+
+def _get_candidate_vision_models(provider: str) -> list[str]:
+    explicit_nfce_model = (getattr(settings, "NFCE_VISION_MODEL", "") or os.getenv("NFCE_VISION_MODEL", "") or "").strip()
+    explicit_groq_model = (getattr(settings, "GROQ_VISION_MODEL", "") or os.getenv("GROQ_VISION_MODEL", "") or "").strip()
+    explicit_openrouter_model = (
+        getattr(settings, "OPENROUTER_VISION_MODEL", "") or os.getenv("OPENROUTER_VISION_MODEL", "") or ""
+    ).strip()
+    configured = (getattr(settings, "AI_MODEL", "") or os.getenv("AI_MODEL", "") or "").strip()
+    lowered = configured.lower()
+
+    candidates: list[str] = []
+
+    def _add(model_name: str) -> None:
+        cleaned = (model_name or "").strip()
+        if cleaned and cleaned not in candidates:
+            candidates.append(cleaned)
 
     if provider == "gemini":
         if explicit_nfce_model and _is_valid_gemini_model(explicit_nfce_model):
-            return explicit_nfce_model
+            _add(explicit_nfce_model)
         if configured and _is_valid_gemini_model(configured):
-            return configured
-        return "gemini-2.5-flash"
+            _add(configured)
+        _add("gemini-2.5-flash")
+        return candidates
 
-    if explicit_nfce_model:
-        return explicit_nfce_model
-
-    lowered = configured.lower()
     if provider == "groq":
-        if configured and any(x in lowered for x in ("llama-4", "scout", "maverick", "vision")):
-            return configured
-        return "meta-llama/llama-4-scout-17b-16e-instruct"
+        _add(explicit_groq_model)
+        _add(explicit_nfce_model)
+        if configured and any(x in lowered for x in ("llama-4", "scout", "maverick", "vision", "qwen3.8", "qwen3.6", "qwen2.5-vl")):
+            _add(configured)
+        for fallback in GROQ_VISION_FALLBACK_MODELS:
+            _add(fallback)
+        return candidates
 
     if provider == "openrouter":
+        _add(explicit_openrouter_model)
+        _add(explicit_nfce_model)
         if configured and "/" in configured and not configured.startswith("openai/gpt-"):
-            return configured
-        return "google/gemma-3-27b-it:free"
+            _add(configured)
+        for fallback in OPENROUTER_VISION_FALLBACK_MODELS:
+            _add(fallback)
+        return candidates
 
     if provider == "openai":
+        _add(explicit_nfce_model)
         if configured and not any(x in lowered for x in ("gemini", "llama", "qwen", "mistral", "ollama")):
-            return configured.split("/", 1)[-1] if configured.startswith("openai/") else configured
-        return "gpt-4o-mini"
+            _add(configured.split("/", 1)[-1] if configured.startswith("openai/") else configured)
+        _add("gpt-4o-mini")
+        _add("gpt-4.1-mini")
+        return candidates
 
     if provider == "lovable":
+        _add(explicit_nfce_model)
         if configured and not any(x in lowered for x in ("llama", "qwen", "mistral", "ollama")):
-            return configured
-        return "openai/gpt-5.5"
+            _add(configured)
+        _add("openai/gpt-5.5")
+        return candidates
 
-    return configured
+    _add(explicit_nfce_model)
+    _add(configured)
+    return candidates
+
+
+def _resolve_vision_model(provider: str) -> str:
+    candidates = _get_candidate_vision_models(provider)
+    return candidates[0] if candidates else ""
 
 
 def format_gemini_http_error(status_code: int, detail: str) -> str:
@@ -1090,44 +1166,45 @@ def extract_nfce_with_ai(
             if provider == "gemini":
                 raw_json_str = _call_gemini_vision(keys["gemini"], prompt, image_bytes, mime_type)
             elif provider == "groq":
-                raw_json_str = _call_openai_compatible(
+                raw_json_str = _call_openai_compatible_with_fallback(
+                    provider="groq",
                     base_url="https://api.groq.com/openai/v1/chat/completions",
                     headers={"Authorization": f"Bearer {keys['groq']}"},
-                    model=_resolve_vision_model("groq"),
                     prompt=prompt,
                     image_bytes=image_bytes,
                     mime_type=mime_type,
+                    api_key=keys["groq"],
                 )
             elif provider == "openrouter":
-                raw_json_str = _call_openai_compatible(
+                raw_json_str = _call_openai_compatible_with_fallback(
+                    provider="openrouter",
                     base_url="https://openrouter.ai/api/v1/chat/completions",
                     headers={
                         "Authorization": f"Bearer {keys['openrouter']}",
                         "HTTP-Referer": "https://lv-finance-ia.vercel.app",
                         "X-Title": "LV Finance IA",
                     },
-                    model=_resolve_vision_model("openrouter"),
                     prompt=prompt,
                     image_bytes=image_bytes,
                     mime_type=mime_type,
                 )
             elif provider == "lovable":
-                raw_json_str = _call_openai_compatible(
+                raw_json_str = _call_openai_compatible_with_fallback(
+                    provider="lovable",
                     base_url="https://ai.gateway.lovable.dev/v1/chat/completions",
                     headers={
                         "Authorization": f"Bearer {keys['lovable']}",
                         "Lovable-API-Key": keys["lovable"],
                     },
-                    model=_resolve_vision_model("lovable"),
                     prompt=prompt,
                     image_bytes=image_bytes,
                     mime_type=mime_type,
                 )
             elif provider == "openai":
-                raw_json_str = _call_openai_compatible(
+                raw_json_str = _call_openai_compatible_with_fallback(
+                    provider="openai",
                     base_url="https://api.openai.com/v1/chat/completions",
                     headers={"Authorization": f"Bearer {keys['openai']}"},
-                    model=_resolve_vision_model("openai"),
                     prompt=prompt,
                     image_bytes=image_bytes,
                     mime_type=mime_type,
@@ -1158,6 +1235,97 @@ def extract_nfce_with_ai(
         raise NfceExtractionError(f"Resposta da IA não retornou JSON válido: {exc}") from exc
 
     return normalize_ai_nfce_dict(parsed, nfce_url=nfce_url, source="ai_vision" if image_bytes else "ai_text")
+
+
+def _discover_groq_vision_models(api_key: str, already_tried: set[str]) -> list[str]:
+    if not api_key:
+        return []
+    try:
+        resp = requests.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=10,
+        )
+        if resp.status_code >= 400:
+            return []
+        payload = resp.json()
+    except (requests.RequestException, ValueError):
+        return []
+
+    raw_items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(raw_items, list):
+        return []
+
+    filtered: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("id") or "").strip()
+        if not model_id or model_id in already_tried:
+            continue
+        lowered = model_id.lower()
+        if any(skip in lowered for skip in ("whisper", "tts", "guard", "embed", "safeguard", "orpheus")):
+            continue
+        if any(token in lowered for token in _GROQ_LIVE_DISCOVERY_PRIORITY):
+            filtered.append(model_id)
+
+    def _priority_rank(name: str) -> tuple[int, str]:
+        lowered = name.lower()
+        for idx, token in enumerate(_GROQ_LIVE_DISCOVERY_PRIORITY):
+            if token in lowered:
+                return (idx, name)
+        return (len(_GROQ_LIVE_DISCOVERY_PRIORITY), name)
+
+    filtered.sort(key=_priority_rank)
+    return filtered
+
+
+def _call_openai_compatible_with_fallback(
+    *,
+    provider: str,
+    base_url: str,
+    headers: dict[str, str],
+    prompt: str,
+    image_bytes: bytes | None,
+    mime_type: str,
+    api_key: str = "",
+) -> str:
+    candidates = _get_candidate_vision_models(provider)
+    tried: set[str] = set()
+    last_model_error: NfceExtractionError | None = None
+
+    for model in candidates:
+        tried.add(model)
+        try:
+            return _call_openai_compatible(
+                base_url=base_url,
+                headers=headers,
+                model=model,
+                prompt=prompt,
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+            )
+        except _ModelUnavailableError as exc:
+            last_model_error = exc
+
+    if provider == "groq" and api_key:
+        for model in _discover_groq_vision_models(api_key, tried):
+            tried.add(model)
+            try:
+                return _call_openai_compatible(
+                    base_url=base_url,
+                    headers=headers,
+                    model=model,
+                    prompt=prompt,
+                    image_bytes=image_bytes,
+                    mime_type=mime_type,
+                )
+            except _ModelUnavailableError as exc:
+                last_model_error = exc
+
+    if last_model_error is not None:
+        raise NfceExtractionError(str(last_model_error)) from last_model_error
+    raise NfceExtractionError("Nenhum modelo compatível disponível para o provedor de IA.")
 
 
 def _call_openai_compatible(
@@ -1192,7 +1360,10 @@ def _call_openai_compatible(
     if resp.status_code >= 400:
         detail = _extract_provider_error_detail(resp)
         suffix = f": {detail}" if detail else ""
-        raise NfceExtractionError(f"Provedor de IA retornou erro ({resp.status_code}){suffix}.")
+        msg = f"Provedor de IA retornou erro ({resp.status_code}){suffix}."
+        if _is_model_unavailable_error(resp.status_code, detail):
+            raise _ModelUnavailableError(msg)
+        raise NfceExtractionError(msg)
     data = resp.json()
     try:
         return data["choices"][0]["message"]["content"]
