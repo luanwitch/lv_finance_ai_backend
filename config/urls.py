@@ -3,6 +3,8 @@ from django.db import connection
 from django.http import JsonResponse
 from django.urls import include, path
 
+from transactions.nfce_service import get_ai_diagnostics
+
 
 def json_bad_request(request, exception):
     return JsonResponse(
@@ -30,6 +32,7 @@ def health_check(request):
         {
             "status": "ok" if db_ok else "error",
             "database": "ok" if db_ok else "error",
+            **get_ai_diagnostics(),
         },
         status=status_code,
     )

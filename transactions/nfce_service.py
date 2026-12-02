@@ -6,6 +6,7 @@ import base64
 import io
 import ipaddress
 import json
+import os
 import re
 import socket
 import xml.etree.ElementTree as ET
@@ -831,10 +832,24 @@ def extract_nfce_from_url(url: str) -> dict[str, Any]:
 
 
 def _get_ai_keys() -> dict[str, str]:
+    gemini = (
+        getattr(settings, "GEMINI_API_KEY", "")
+        or getattr(settings, "GOOGLE_API_KEY", "")
+        or os.getenv("GEMINI_API_KEY", "")
+        or os.getenv("GOOGLE_API_KEY", "")
+        or os.getenv("GOOGLE_GEMINI_API_KEY", "")
+        or os.getenv("GEMINI_KEY", "")
+    ).strip()
+    openai = (
+        getattr(settings, "OPENAI_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")
+    ).strip()
+    lovable = (
+        getattr(settings, "LOVABLE_API_KEY", "") or os.getenv("LOVABLE_API_KEY", "")
+    ).strip()
     return {
-        "gemini": (getattr(settings, "GEMINI_API_KEY", "") or "").strip(),
-        "openai": (getattr(settings, "OPENAI_API_KEY", "") or "").strip(),
-        "lovable": (getattr(settings, "LOVABLE_API_KEY", "") or "").strip(),
+        "gemini": gemini,
+        "openai": openai,
+        "lovable": lovable,
     }
 
 
@@ -848,6 +863,8 @@ def _resolve_provider_order() -> list[str]:
     preferred = (
         getattr(settings, "NFCE_AI_PROVIDER", "")
         or getattr(settings, "AI_PROVIDER", "")
+        or os.getenv("NFCE_AI_PROVIDER", "")
+        or os.getenv("AI_PROVIDER", "")
         or ""
     ).strip().lower()
 
@@ -857,6 +874,21 @@ def _resolve_provider_order() -> list[str]:
     else:
         ordered = default_order
     return [p for p in ordered if keys.get(p)]
+
+
+def get_ai_diagnostics() -> dict[str, Any]:
+    """Retorna apenas flags booleanas e nomes de provedor/modelo (sem segredos)."""
+    keys = _get_ai_keys()
+    providers = _resolve_provider_order()
+    primary = providers[0] if providers else None
+    return {
+        "gemini_configured": bool(keys["gemini"]),
+        "openai_configured": bool(keys["openai"]),
+        "lovable_configured": bool(keys["lovable"]),
+        "multimodal_provider_configured": bool(providers),
+        "active_ai_provider": primary,
+        "vision_model": _resolve_vision_model(primary) if primary else None,
+    }
 
 
 RETIRED_GEMINI_MODEL_TOKENS = ("gemini-1.0", "gemini-1.5", "gemini-pro", "gemini-2.0-flash-exp")

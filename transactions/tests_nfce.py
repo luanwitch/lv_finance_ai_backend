@@ -836,4 +836,36 @@ class NfceApiTests(TestCase):
         self.assertEqual(res.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
         self.assertIn("não retornou conteúdo legível", res.data["detail"])
 
+    @override_settings(GEMINI_API_KEY="", OPENAI_API_KEY="", LOVABLE_API_KEY="")
+    def test_health_and_runtime_env_gemini_key_diagnostics(self):
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "  AIzaRuntimeEnvKey  "}, clear=False):
+            res = self.client.get("/health/")
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            data = res.json()
+            self.assertTrue(data["gemini_configured"])
+            self.assertTrue(data["multimodal_provider_configured"])
+            self.assertEqual(data["active_ai_provider"], "gemini")
+            self.assertEqual(data["vision_model"], "gemini-2.5-flash")
+            self.assertNotIn("AIzaRuntimeEnvKey", str(data))
+
+        with patch.dict(
+            "os.environ",
+            {
+                "GEMINI_API_KEY": "",
+                "GOOGLE_API_KEY": "",
+                "GOOGLE_GEMINI_API_KEY": "",
+                "GEMINI_KEY": "",
+                "OPENAI_API_KEY": "",
+                "LOVABLE_API_KEY": "",
+            },
+            clear=False,
+        ):
+            res_empty = self.client.get("/health/")
+            self.assertEqual(res_empty.status_code, status.HTTP_200_OK)
+            data_empty = res_empty.json()
+            self.assertFalse(data_empty["gemini_configured"])
+            self.assertFalse(data_empty["multimodal_provider_configured"])
+            self.assertIsNone(data_empty["active_ai_provider"])
+
+
 

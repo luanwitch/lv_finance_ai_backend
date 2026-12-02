@@ -347,7 +347,13 @@ AI_MODEL = (os.getenv("AI_MODEL", "") or "").strip()
 NFCE_AI_PROVIDER = (os.getenv("NFCE_AI_PROVIDER", "") or "").strip().lower()
 NFCE_VISION_MODEL = (os.getenv("NFCE_VISION_MODEL", "") or "").strip()
 AUTHENTICATION_API_KEY = (os.getenv("AUTHENTICATION_API_KEY", "") or "").strip()
-GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+GEMINI_API_KEY = (
+    os.getenv("GEMINI_API_KEY")
+    or os.getenv("GOOGLE_API_KEY")
+    or os.getenv("GOOGLE_GEMINI_API_KEY")
+    or os.getenv("GEMINI_KEY")
+    or ""
+).strip()
 OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY", "") or "").strip()
 LOVABLE_API_KEY = (os.getenv("LOVABLE_API_KEY", "") or "").strip()
 
