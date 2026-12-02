@@ -569,6 +569,19 @@ def reconcile_statement_entries(
     used_tx_ids: set[int] = set()
 
     for entry in entries:
+        from .phase5_service import apply_category_rule_to_fields, serialize_rule_summary
+
+        rule_cat, _, matched_rule = apply_category_rule_to_fields(
+            user,
+            texts=[entry.get("description")],
+            tx_type=entry.get("type"),
+            current_category=entry.get("category") or "outros",
+            increment_hit=False,
+        )
+        entry["category"] = rule_cat
+        if matched_rule is not None:
+            entry["applied_rule"] = serialize_rule_summary(matched_rule)
+
         fitid = entry["fitid"]
         entry_date = datetime.strptime(entry["date"], "%Y-%m-%d").date()
         entry_amt = Decimal(entry["amount"]).quantize(Decimal("0.01"))
@@ -749,6 +762,21 @@ def commit_statement_reconciliation(
         cat_slug = str(raw.get("category") or "outros").strip().lower()
         if cat_slug not in CATEGORY_SLUGS:
             cat_slug = "outros"
+        from .phase5_service import apply_category_rule_to_fields
+
+        rule_cat, rule_acc_id, _ = apply_category_rule_to_fields(
+            user,
+            texts=[desc],
+            tx_type=tx_type,
+            current_category=cat_slug,
+            current_account_id=account.id if account else None,
+            increment_hit=True,
+        )
+        if cat_slug == "outros" or raw.get("applied_rule"):
+            cat_slug = rule_cat
+        resolved_acc = account
+        if resolved_acc is None and rule_acc_id is not None:
+            resolved_acc = Account.objects.filter(user=user, pk=rule_acc_id).first()
         cat_fk = _resolve_category_fk(user, cat_slug)
 
         try:
@@ -762,7 +790,7 @@ def commit_statement_reconciliation(
                     type=tx_type,
                     date=tx_date,
                     description=f"Extrato bancário · {desc}",
-                    account=account,
+                    account=resolved_acc,
                     statement_fitid=fitid,
                 )
             handle_event(EVENT_TRANSACTION_CREATED, user, tx)

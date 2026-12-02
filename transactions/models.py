@@ -449,3 +449,60 @@ class Budget(models.Model):
 
     def __str__(self):
         return f"{self.category}: {self.monthly_limit} ({'ativo' if self.is_active else 'pausado'})"
+
+
+class CategoryRule(models.Model):
+    """Regra inteligente de auto-categorização e sugestão de conta aprendida ou manual."""
+
+    MATCH_CONTAINS = "contains"
+    MATCH_STARTS_WITH = "starts_with"
+    MATCH_EXACT = "exact"
+
+    MATCH_TYPE_CHOICES = (
+        (MATCH_CONTAINS, "Contém"),
+        (MATCH_STARTS_WITH, "Começa com"),
+        (MATCH_EXACT, "Exato"),
+    )
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="category_rules",
+    )
+    pattern = models.CharField(max_length=120)
+    normalized_pattern = models.CharField(max_length=120, db_index=True)
+    match_type = models.CharField(
+        max_length=20,
+        choices=MATCH_TYPE_CHOICES,
+        default=MATCH_CONTAINS,
+    )
+    category = models.CharField(max_length=60)
+    account = models.ForeignKey(
+        "transactions.Account",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="category_rules",
+    )
+    priority = models.IntegerField(default=10)
+    hit_count = models.PositiveIntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-priority", "-hit_count", "id"]
+        indexes = [
+            models.Index(fields=["user", "is_active"]),
+            models.Index(fields=["user", "normalized_pattern"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "normalized_pattern", "match_type"],
+                name="unique_user_category_rule_pattern",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.pattern} ({self.match_type}) -> {self.category}"
+

@@ -3,6 +3,7 @@ from rest_framework.routers import DefaultRouter
 
 from .views import (
     AccountViewSet,
+    CategoryRuleViewSet,
     ImportReceiptAPIView,
     NfceExtractAPIView,
     NfceImportAPIView,
@@ -18,6 +19,11 @@ router.register(
     "accounts",
     AccountViewSet,
     basename="account",
+)
+router.register(
+    "category-rules",
+    CategoryRuleViewSet,
+    basename="category-rule",
 )
 router.register(
     "recurring",

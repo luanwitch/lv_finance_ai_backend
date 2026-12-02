@@ -21,7 +21,7 @@ from gamification.services import (
     handle_event,
 )
 
-from .models import Account, Budget, RecurringTransaction, Transaction
+from .models import Account, Budget, CategoryRule, RecurringTransaction, Transaction
 from .nfce_service import (
     NfceExtractionError,
     NfceRateLimitError,
@@ -49,9 +49,16 @@ from .phase4_service import (
     get_weekly_summary_for_user,
     resolve_reference_date,
 )
+from .phase5_service import (
+    apply_category_rule_to_fields,
+    get_cashflow_projection_for_user,
+    learn_category_rule_from_transaction,
+    serialize_rule_summary,
+)
 from .serializers import (
     AccountSerializer,
     BudgetSerializer,
+    CategoryRuleSerializer,
     ImportReceiptSerializer,
     MaterializeRecurringSerializer,
     NfceExtractSerializer,
@@ -416,6 +423,30 @@ class TransactionViewSet(viewsets.ModelViewSet):
         headers = self.get_success_headers(data)
         return Response(data, status=status.HTTP_201_CREATED, headers=headers)
 
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        prev_category = instance.category
+        prev_account_id = instance.account_id
+
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+        updated = serializer.instance
+
+        data = dict(serializer.data)
+        learned_rule = learn_category_rule_from_transaction(
+            request.user,
+            updated,
+            category_changed=(updated.category != prev_category),
+            account_changed=(
+                updated.account_id != prev_account_id and updated.account_id is not None
+            ),
+        )
+        if learned_rule is not None:
+            data["learned_rule"] = learned_rule
+        return Response(data)
+
     def perform_destroy(self, instance):
         scope = (self.request.query_params.get("scope") or "").strip().lower()
         if scope == "group" and instance.installment_group_id:
@@ -509,6 +540,29 @@ class TransactionViewSet(viewsets.ModelViewSet):
         ref_date = resolve_reference_date(date_param=date_param, month_param=month_param)
         return Response(get_weekly_summary_for_user(request.user, reference_date=ref_date))
 
+    @action(detail=False, methods=["get"], url_path="cashflow-projection")
+    def cashflow_projection(self, request):
+        """GET /api/transactions/transactions/cashflow-projection/?days=30|60|90"""
+        raw_days = (request.query_params.get("days") or "30").strip()
+        try:
+            days = int(raw_days)
+        except ValueError:
+            days = 30
+        if days not in (30, 60, 90):
+            return Response(
+                {"detail": "Parâmetro 'days' deve ser 30, 60 ou 90."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        date_param = (request.query_params.get("date") or "").strip()
+        ref_date = resolve_reference_date(date_param=date_param)
+        return Response(
+            get_cashflow_projection_for_user(
+                request.user,
+                days=days,
+                reference_date=ref_date,
+            )
+        )
+
     @action(detail=True, methods=["get"], url_path="receipt")
     def receipt(self, request, pk=None):
         """Retorna a miniatura comprimida do comprovante vinculada ao lançamento."""
@@ -599,6 +653,36 @@ class NfceExtractAPIView(APIView):
             extracted["suggested_account_id"] = matched_acc.id
             extracted["suggested_account_name"] = matched_acc.name
             extracted["suggested_account_reason"] = match_reason
+
+        # Regras inteligentes de auto-categorização (antes de confiar no palpite da IA)
+        item_descs = " ".join(
+            str(it.get("descricao") or "")
+            for it in (extracted.get("itens") or [])
+            if isinstance(it, dict)
+        )
+        rule_cat, rule_acc_id, matched_rule = apply_category_rule_to_fields(
+            request.user,
+            texts=[
+                extracted.get("emitente_nome"),
+                extracted.get("nfce_url"),
+                item_descs,
+            ],
+            tx_type=extracted.get("type"),
+            current_category=extracted.get("category") or "outros",
+            current_account_id=matched_acc.id if matched_acc else None,
+            increment_hit=False,
+        )
+        if matched_rule is not None:
+            extracted["category"] = rule_cat
+            extracted["applied_rule"] = serialize_rule_summary(matched_rule)
+            if matched_acc is None and rule_acc_id is not None:
+                rule_acc = Account.objects.filter(user=request.user, pk=rule_acc_id).first()
+                if rule_acc is not None:
+                    matched_acc = rule_acc
+                    match_reason = f"Regra '{matched_rule.pattern}'"
+                    extracted["suggested_account_id"] = rule_acc.id
+                    extracted["suggested_account_name"] = rule_acc.name
+                    extracted["suggested_account_reason"] = match_reason
         return Response(extracted, status=status.HTTP_200_OK)
 
 
@@ -623,6 +707,9 @@ class NfceImportAPIView(APIView):
             )
 
         amount_mode = str(payload.pop("installment_amount_mode", "split_total") or "split_total")
+        force_save = str(payload.pop("force_save", "") or "").strip().lower() in {"1", "true", "yes"}
+        apply_rules = str(payload.pop("apply_category_rules", "") or "").strip().lower() in {"1", "true", "yes"}
+        check_duplicates = str(payload.pop("check_duplicates", "") or "").strip().lower() in {"1", "true", "yes"}
 
         for helper_key in (
             "image",
@@ -647,6 +734,77 @@ class NfceImportAPIView(APIView):
                 + (f" ({pag})" if pag else "")
             )
 
+        # Camada 2 & 3: Proteção contra duplicidade em importação direta (incluindo OCR local-first)
+        req_hash = (str(payload.get("receipt_hash") or "").strip().lower()[:64])
+        if not force_save and req_hash:
+            existing_hash = _find_existing_by_receipt_hash(request.user, {req_hash})
+            if existing_hash is not None:
+                dup_msg = "Este comprovante/print já foi importado anteriormente."
+                return Response(
+                    {
+                        "code": "duplicate_receipt",
+                        "detail": dup_msg,
+                        "already_imported": True,
+                        "duplicate_reason": dup_msg,
+                        "duplicate_layer": "image_hash",
+                        "existing_transaction": TransactionSerializer(
+                            existing_hash, context={"request": request}
+                        ).data,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+        if check_duplicates and not force_save:
+            dup_stub = {
+                "type": payload["type"],
+                "chave_acesso": payload.get("chave_acesso"),
+                "pix_e2e_id": payload.get("pix_e2e_id"),
+                "emitente_nome": payload.get("emitente_nome") or payload.get("title"),
+                "valor_total": payload.get("valor_total") or payload.get("amount"),
+                "date": payload.get("date"),
+            }
+            existing_dup, dup_reason, dup_layer = _find_existing_receipt_duplicate(
+                request.user, dup_stub
+            )
+            if existing_dup is not None:
+                return Response(
+                    {
+                        "code": "duplicate_receipt",
+                        "detail": dup_reason,
+                        "already_imported": True,
+                        "duplicate_reason": dup_reason,
+                        "duplicate_layer": dup_layer,
+                        "existing_transaction": TransactionSerializer(
+                            existing_dup, context={"request": request}
+                        ).data,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+        matched_rule = None
+        if apply_rules or not payload.get("category") or payload.get("category") == "outros":
+            cur_acc = payload.get("account")
+            try:
+                cur_acc_id = int(cur_acc) if cur_acc not in (None, "") else None
+            except (TypeError, ValueError):
+                cur_acc_id = None
+            rule_cat, rule_acc_id, matched_rule = apply_category_rule_to_fields(
+                request.user,
+                texts=[
+                    payload.get("emitente_nome"),
+                    payload.get("title"),
+                    payload.get("nfce_url"),
+                ],
+                tx_type=payload["type"],
+                current_category=str(payload.get("category") or "outros"),
+                current_account_id=cur_acc_id,
+                increment_hit=True,
+            )
+            if matched_rule is not None:
+                payload["category"] = rule_cat
+                if cur_acc_id is None and rule_acc_id is not None:
+                    payload["account"] = rule_acc_id
+
         thumb_bytes, thumb_mime = build_receipt_thumbnail(image_bytes)
 
         serializer = TransactionSerializer(
@@ -659,22 +817,37 @@ class NfceImportAPIView(APIView):
             save_kwargs["receipt_thumbnail"] = thumb_bytes
             save_kwargs["receipt_mime_type"] = thumb_mime
 
-        with transaction.atomic():
-            instance = serializer.save(**save_kwargs)
-            inst_count = instance.installment_count or 1
-            if inst_count > 1:
-                create_installment_series(
-                    first_instance=instance,
-                    installment_count=inst_count,
-                    installment_number=instance.installment_number or 1,
-                    amount_mode=amount_mode,
-                )
+        try:
+            with transaction.atomic():
+                instance = serializer.save(**save_kwargs)
+                inst_count = instance.installment_count or 1
+                if inst_count > 1:
+                    create_installment_series(
+                        first_instance=instance,
+                        installment_count=inst_count,
+                        installment_number=instance.installment_number or 1,
+                        amount_mode=amount_mode,
+                    )
+        except IntegrityError:
+            dup_msg = "Esta NFC-e já foi importada anteriormente."
+            return Response(
+                {
+                    "code": "duplicate_receipt",
+                    "detail": dup_msg,
+                    "already_imported": True,
+                    "duplicate_reason": dup_msg,
+                    "duplicate_layer": "semantic_key",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
 
         handle_event(EVENT_TRANSACTION_CREATED, request.user, instance)
         data = dict(TransactionSerializer(instance, context={"request": request}).data)
         budget_alert = evaluate_budget_alert_for_transaction(request.user, instance)
         if budget_alert is not None:
             data["budget_alert"] = budget_alert
+        if matched_rule is not None:
+            data["applied_rule"] = serialize_rule_summary(matched_rule)
         return Response(data, status=status.HTTP_201_CREATED)
 
 
@@ -770,6 +943,36 @@ class ImportReceiptAPIView(APIView):
             extracted["suggested_account_id"] = matched_acc.id
             extracted["suggested_account_name"] = matched_acc.name
             extracted["suggested_account_reason"] = match_reason
+
+        # Regras inteligentes de auto-categorização (antes de confiar no palpite da IA)
+        item_descs = " ".join(
+            str(it.get("descricao") or "")
+            for it in (extracted.get("itens") or [])
+            if isinstance(it, dict)
+        )
+        rule_cat, rule_acc_id, matched_rule = apply_category_rule_to_fields(
+            request.user,
+            texts=[
+                extracted.get("emitente_nome"),
+                extracted.get("nfce_url"),
+                item_descs,
+            ],
+            tx_type=extracted.get("type"),
+            current_category=extracted.get("category") or "outros",
+            current_account_id=resolved_account.id if resolved_account else None,
+            increment_hit=False,
+        )
+        if matched_rule is not None:
+            extracted["category"] = rule_cat
+            if resolved_account is None and rule_acc_id is not None:
+                rule_acc = Account.objects.filter(user=request.user, pk=rule_acc_id).first()
+                if rule_acc is not None:
+                    resolved_account = rule_acc
+                    matched_acc = rule_acc
+                    match_reason = f"Regra '{matched_rule.pattern}'"
+                    extracted["suggested_account_id"] = rule_acc.id
+                    extracted["suggested_account_name"] = rule_acc.name
+                    extracted["suggested_account_reason"] = match_reason
 
         chave = extracted.get("chave_acesso")
         pix_e2e_id = extracted.get("pix_e2e_id")
@@ -932,6 +1135,11 @@ class ImportReceiptAPIView(APIView):
 
         handle_event(EVENT_TRANSACTION_CREATED, request.user, instance)
         budget_alert = evaluate_budget_alert_for_transaction(request.user, instance)
+        if matched_rule is not None:
+            from django.db.models import F
+
+            CategoryRule.objects.filter(pk=matched_rule.pk).update(hit_count=F("hit_count") + 1)
+            matched_rule.hit_count = (matched_rule.hit_count or 0) + 1
 
         return Response(
             {
@@ -944,6 +1152,7 @@ class ImportReceiptAPIView(APIView):
                 "suggested_account_reason": match_reason or None,
                 "created_installments_count": len(created_series),
                 "budget_alert": budget_alert,
+                "applied_rule": serialize_rule_summary(matched_rule),
                 "extracted": extracted,
                 "transaction": TransactionSerializer(
                     instance,
@@ -1003,6 +1212,7 @@ class ParseVoiceTransactionAPIView(APIView):
                 audio_bytes=audio_bytes,
                 mime_type=mime_type,
                 text=text,
+                user=request.user,
             )
         except VoiceExtractionError as exc:
             return Response(
@@ -1208,4 +1418,18 @@ class BudgetViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)
+
+
+class CategoryRuleViewSet(viewsets.ModelViewSet):
+    """CRUD de regras inteligentes de auto-categorização de lançamentos."""
+
+    serializer_class = CategoryRuleSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return CategoryRule.objects.filter(user=self.request.user).select_related("account")
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
 

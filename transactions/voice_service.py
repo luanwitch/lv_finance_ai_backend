@@ -322,6 +322,7 @@ def extract_transaction_from_voice(
     audio_bytes: bytes | None = None,
     mime_type: str = "audio/webm",
     text: str = "",
+    user=None,
 ) -> dict[str, Any]:
     """Interpreta áudio curto ou frase falada em campos estruturados de lançamento."""
     if audio_bytes is not None:
@@ -423,4 +424,24 @@ def extract_transaction_from_voice(
     if not isinstance(parsed, (dict, list)):
         raise VoiceExtractionError("A IA retornou estrutura inesperada para o lançamento.")
 
-    return normalize_voice_payload(parsed)
+    normalized = normalize_voice_payload(parsed)
+    if user is not None and getattr(user, "is_authenticated", False):
+        from .phase5_service import apply_category_rule_to_fields, serialize_rule_summary
+
+        applied_rules: list[dict[str, Any]] = []
+        for entry in normalized.get("transactions") or []:
+            cat, _, matched = apply_category_rule_to_fields(
+                user,
+                texts=[entry.get("description"), entry.get("transcript")],
+                tx_type=entry.get("type"),
+                current_category=entry.get("category") or "outros",
+                increment_hit=False,
+            )
+            entry["category"] = cat
+            if matched is not None:
+                applied_rules.append(serialize_rule_summary(matched))
+        if normalized.get("transactions"):
+            normalized["category"] = normalized["transactions"][0]["category"]
+        if applied_rules:
+            normalized["applied_rule"] = applied_rules[0]
+    return normalized

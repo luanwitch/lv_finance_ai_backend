@@ -5,7 +5,7 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from .categories import CATEGORY_MAP, CATEGORY_SLUGS
-from .models import Account, Budget, RecurringTransaction, Transaction, compute_tributo_total
+from .models import Account, Budget, CategoryRule, RecurringTransaction, Transaction, compute_tributo_total
 from .nfce_service import (
     extract_chave_acesso,
     normalize_cnpj,
@@ -824,4 +824,86 @@ class BudgetSerializer(serializers.ModelSerializer):
                     {"category": ["Já existe um orçamento cadastrado para essa categoria."]}
                 )
         return attrs
+
+
+class CategoryRuleSerializer(serializers.ModelSerializer):
+    account_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = CategoryRule
+        fields = (
+            "id",
+            "pattern",
+            "normalized_pattern",
+            "match_type",
+            "category",
+            "account",
+            "account_name",
+            "priority",
+            "hit_count",
+            "is_active",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = (
+            "id",
+            "normalized_pattern",
+            "account_name",
+            "hit_count",
+            "created_at",
+            "updated_at",
+        )
+
+    def get_account_name(self, obj: CategoryRule) -> str | None:
+        return obj.account.name if obj.account else None
+
+    def validate_pattern(self, value: str) -> str:
+        from .phase5_service import normalize_rule_text
+
+        cleaned = " ".join(str(value or "").split()).strip()
+        if len(normalize_rule_text(cleaned)) < 2:
+            raise serializers.ValidationError(
+                "Informe um texto/estabelecimento com pelo menos 2 caracteres."
+            )
+        return cleaned[:120]
+
+    def validate_category(self, value: str) -> str:
+        clean = (value or "").strip().lower()
+        if clean not in CATEGORY_SLUGS:
+            raise serializers.ValidationError("Categoria inválida.")
+        return clean
+
+    def validate_account(self, value):
+        request = self.context.get("request")
+        if value is not None and request and request.user.is_authenticated:
+            if value.user_id != request.user.id:
+                raise serializers.ValidationError("Conta não pertence ao usuário autenticado.")
+        return value
+
+    def validate(self, attrs):
+        from .phase5_service import normalize_rule_text
+
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        pattern = attrs.get("pattern") or (self.instance.pattern if self.instance else "")
+        match_type = attrs.get("match_type") or (
+            self.instance.match_type if self.instance else CategoryRule.MATCH_CONTAINS
+        )
+        norm_pat = normalize_rule_text(pattern)
+        attrs["normalized_pattern"] = norm_pat
+
+        if user and user.is_authenticated and norm_pat:
+            qs = CategoryRule.objects.filter(
+                user=user,
+                normalized_pattern=norm_pat,
+                match_type=match_type,
+            )
+            if self.instance is not None:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError(
+                    {"pattern": ["Já existe uma regra com esse texto e tipo de correspondência."]}
+                )
+        return attrs
+
 
