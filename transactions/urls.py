@@ -5,6 +5,7 @@ from .views import (
     ImportReceiptAPIView,
     NfceExtractAPIView,
     NfceImportAPIView,
+    ParseVoiceTransactionAPIView,
     TransactionViewSet,
 )
 
@@ -17,6 +18,7 @@ router.register(
 
 urlpatterns = [
     path("import-receipt/", ImportReceiptAPIView.as_view(), name="import-receipt"),
+    path("parse-voice/", ParseVoiceTransactionAPIView.as_view(), name="parse-voice"),
     path("nfce/extract/", NfceExtractAPIView.as_view(), name="nfce-extract"),
     path("nfce/import/", NfceImportAPIView.as_view(), name="nfce-import"),
     path("", include(router.urls)),

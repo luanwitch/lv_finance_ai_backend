@@ -6,8 +6,13 @@ class CreateGoalTool:
     @staticmethod
     def execute(user, data):
 
-        title = data.get("name")
+        title = (data.get("title") or data.get("name") or "").strip()
         target_amount = data.get("target_amount")
+        deadline = data.get("deadline") or None
+        description = (data.get("description") or "Criada pelo LV Finance IA").strip()
+
+        if not title:
+            raise ValueError("Título da meta é obrigatório.")
 
         # Verifica se a meta já existe
         goal = Goal.objects.filter(
@@ -26,9 +31,10 @@ class CreateGoalTool:
         goal = Goal.objects.create(
             user=user,
             title=title,
-            description="Criada pelo LV Finance IA",
+            description=description,
             target_amount=target_amount,
-            current_amount=0,
+            current_amount=data.get("current_amount") or 0,
+            deadline=deadline,
             status="active"
         )
 

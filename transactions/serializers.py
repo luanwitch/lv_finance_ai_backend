@@ -324,3 +324,20 @@ class NfceExtractSerializer(serializers.Serializer):
 
 class ImportReceiptSerializer(NfceExtractSerializer):
     auto_save = serializers.BooleanField(required=False, default=True)
+
+
+class VoiceParseSerializer(serializers.Serializer):
+    audio_base64 = serializers.CharField(required=False, allow_blank=True)
+    mime_type = serializers.CharField(max_length=80, required=False, default="audio/webm")
+    text = serializers.CharField(max_length=1000, required=False, allow_blank=True)
+
+    def validate(self, attrs):
+        audio_b64 = (attrs.get("audio_base64") or "").strip()
+        text = (attrs.get("text") or "").strip()
+        request = self.context.get("request")
+        has_file = bool(request and request.FILES.get("audio"))
+        if not any([has_file, audio_b64, text]):
+            raise serializers.ValidationError(
+                "Envie um arquivo de áudio, audio_base64 ou texto para interpretação."
+            )
+        return attrs

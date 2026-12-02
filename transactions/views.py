@@ -28,6 +28,11 @@ from .serializers import (
     ImportReceiptSerializer,
     NfceExtractSerializer,
     TransactionSerializer,
+    VoiceParseSerializer,
+)
+from .voice_service import (
+    VoiceExtractionError,
+    extract_transaction_from_voice,
 )
 
 
@@ -405,3 +410,62 @@ class ImportReceiptAPIView(APIView):
             },
             status=status.HTTP_201_CREATED,
         )
+
+
+class ParseVoiceTransactionAPIView(APIView):
+    """POST /api/transactions/parse-voice/
+
+    Recebe áudio gravado (multipart `audio` ou `audio_base64`) ou texto de comando
+    de voz e extrai JSON estruturado (`type`, `amount`, `description`, `category`,
+    `date`, `payment_method`) usando Gemini multimodal.
+    """
+
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "receipt_import"
+
+    def post(self, request):
+        serializer = VoiceParseSerializer(
+            data=request.data,
+            context={"request": request},
+        )
+        serializer.is_valid(raise_exception=True)
+
+        uploaded = request.FILES.get("audio")
+        audio_b64 = (serializer.validated_data.get("audio_base64") or "").strip()
+        mime_type = (serializer.validated_data.get("mime_type") or "audio/webm").strip()
+        text = (serializer.validated_data.get("text") or "").strip()
+
+        audio_bytes = None
+        if uploaded is not None:
+            audio_bytes = uploaded.read()
+            mime_type = getattr(uploaded, "content_type", "") or mime_type
+        elif audio_b64:
+            if audio_b64.startswith("data:") and "," in audio_b64:
+                header, raw_b64 = audio_b64.split(",", 1)
+                if ";" in header:
+                    mime_type = header[5:].split(";", 1)[0] or mime_type
+            else:
+                raw_b64 = audio_b64
+            try:
+                audio_bytes = base64.b64decode(raw_b64, validate=True)
+            except Exception as exc:
+                return Response(
+                    {"detail": "Áudio em base64 inválido."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        try:
+            parsed = extract_transaction_from_voice(
+                audio_bytes=audio_bytes,
+                mime_type=mime_type,
+                text=text,
+            )
+        except VoiceExtractionError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+
+        return Response(parsed, status=status.HTTP_200_OK)
