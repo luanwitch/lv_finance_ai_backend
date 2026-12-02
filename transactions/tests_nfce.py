@@ -1447,6 +1447,89 @@ class NfceApiTests(TestCase):
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
         self.assertEqual(res.data["transaction"]["type"], Transaction.TYPE_INCOME)
 
+    @override_settings(
+        AI_PROVIDER="groq",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_end_to_end_formdata_import_receipt_persists_and_lists_at_top(self, mock_post):
+        import hashlib
+        from django.utils import timezone
+
+        Transaction.objects.create(
+            user=self.user,
+            title="Lançamento Antigo",
+            amount=Decimal("10.00"),
+            type=Transaction.TYPE_EXPENSE,
+            category="outros",
+            date=date(2026, 11, 15),
+        )
+        initial_count = Transaction.objects.filter(user=self.user).count()
+
+        today_str = timezone.localdate().isoformat()
+        groq_ok = MagicMock()
+        groq_ok.status_code = 200
+        groq_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"type":"expense","emitente_nome":"MERCADO E2E FORM","emitente_cnpj":null,'
+                            '"valor_total":64.20,"tributo_federal":3.10,"tributo_estadual":4.00,'
+                            '"tributo_municipal":0,"tributo_total":7.10,'
+                            '"data_emissao":null,"forma_pagamento":"Pix","categoria":"alimentacao","confidence":"high"}'
+                        )
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = groq_ok
+
+        img_bytes = b"\xff\xd8\xff\xe0" + b"e2e-jpeg-formdata-payload"
+        receipt_hash = hashlib.sha256(img_bytes).hexdigest()
+
+        res = self.client.post(
+            self.import_receipt_url,
+            {
+                "image": SimpleUploadedFile("receipt.jpg", img_bytes, content_type="image/jpeg"),
+                "receipt_hash": receipt_hash,
+                "auto_save": "true",
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res.data["saved"])
+        created_tx = res.data["transaction"]
+        self.assertEqual(created_tx["date"], today_str)
+        self.assertEqual(created_tx["receipt_hash"], receipt_hash)
+        self.assertEqual(Transaction.objects.filter(user=self.user).count(), initial_count + 1)
+
+        list_res = self.client.get("/api/transactions/transactions/")
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+        self.assertIsInstance(list_res.data, list)
+        self.assertEqual(list_res.data[0]["id"], created_tx["id"])
+        self.assertEqual(list_res.data[0]["title"], "MERCADO E2E FORM")
+
+        summary_res = self.client.get("/api/transactions/transactions/summary/")
+        self.assertEqual(summary_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(summary_res.data["expense"], Decimal("74.20"))
+        self.assertEqual(summary_res.data["tributo_total"], Decimal("7.10"))
+
+    def test_parse_nfce_datetime_handles_pt_months_and_missing_year(self):
+        from django.utils import timezone
+        from .nfce_service import parse_nfce_datetime
+
+        year = timezone.localdate().year
+        _, iso1 = parse_nfce_datetime("02 dez 2026")
+        self.assertEqual(iso1, "2026-12-02")
+        _, iso2 = parse_nfce_datetime("02/12")
+        self.assertEqual(iso2, f"{year}-12-02")
+
 
 
 

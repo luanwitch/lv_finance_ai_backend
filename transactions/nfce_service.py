@@ -273,10 +273,39 @@ def extract_pix_e2e_id(text_or_id: str | None) -> str | None:
     return None
 
 
+_PT_MONTHS: dict[str, int] = {
+    "jan": 1,
+    "janeiro": 1,
+    "fev": 2,
+    "fevereiro": 2,
+    "mar": 3,
+    "março": 3,
+    "marco": 3,
+    "abr": 4,
+    "abril": 4,
+    "mai": 5,
+    "maio": 5,
+    "jun": 6,
+    "junho": 6,
+    "jul": 7,
+    "julho": 7,
+    "ago": 8,
+    "agosto": 8,
+    "set": 9,
+    "setembro": 9,
+    "out": 10,
+    "outubro": 10,
+    "nov": 11,
+    "novembro": 11,
+    "dez": 12,
+    "dezembro": 12,
+}
+
+
 def parse_nfce_datetime(raw: str | None) -> tuple[datetime | None, str]:
     """Retorna (datetime aware, YYYY-MM-DD)."""
+    today = timezone.localdate()
     if not raw:
-        today = timezone.localdate()
         return None, today.isoformat()
 
     text = str(raw).strip()
@@ -297,6 +326,8 @@ def parse_nfce_datetime(raw: str | None) -> tuple[datetime | None, str]:
         "%d/%m/%Y",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d",
     ):
         try:
             dt = datetime.strptime(text[:19], fmt)
@@ -318,7 +349,36 @@ def parse_nfce_datetime(raw: str | None) -> tuple[datetime | None, str]:
         except ValueError:
             pass
 
-    return None, timezone.localdate().isoformat()
+    # Formatos em português: "02 dez 2026", "2 de dezembro de 2026", "02 dez"
+    m_pt = re.search(
+        r"\b(\d{1,2})\s*(?:de\s+)?([A-Za-zçÇ]+)(?:\s*(?:de\s+|/)?(\d{4}))?\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_pt:
+        day = int(m_pt.group(1))
+        month_num = _PT_MONTHS.get(m_pt.group(2).lower())
+        year = int(m_pt.group(3)) if m_pt.group(3) else today.year
+        if month_num:
+            try:
+                dt = datetime(year, month_num, day, 12, 0, 0)
+                dt = timezone.make_aware(dt, timezone.get_current_timezone())
+                return dt, dt.date().isoformat()
+            except ValueError:
+                pass
+
+    # DD/MM sem ano explícito -> assume ano corrente
+    m_dm = re.search(r"\b(\d{1,2})/(\d{1,2})\b", text)
+    if m_dm:
+        day, month_num = int(m_dm.group(1)), int(m_dm.group(2))
+        try:
+            dt = datetime(today.year, month_num, day, 12, 0, 0)
+            dt = timezone.make_aware(dt, timezone.get_current_timezone())
+            return dt, dt.date().isoformat()
+        except ValueError:
+            pass
+
+    return None, today.isoformat()
 
 
 def infer_receipt_transaction_type(raw_type: Any = None, *texts: str) -> str:
@@ -1178,6 +1238,7 @@ def extract_nfce_with_ai(
             raise NfceExtractionError("A imagem excede o limite de 10 MB.")
         image_bytes, mime_type = _prepare_receipt_image(image_bytes, mime_type)
 
+    today_local = timezone.localdate()
     prompt = (
         "Extraia os dados financeiros/fiscais deste cupom fiscal, NFC-e ou print de comprovante (PIX, cartão, transferência ou loja) brasileiro e responda "
         "EXCLUSIVAMENTE com um JSON válido (sem markdown), com as chaves:\n"
@@ -1190,7 +1251,7 @@ def extract_nfce_with_ai(
         '  "tributo_total": number,\n'
         '  "emitente_nome": string,\n'
         '  "emitente_cnpj": string,\n'
-        '  "data_emissao": "YYYY-MM-DDTHH:MM:SS" ou "YYYY-MM-DD",\n'
+        '  "data_emissao": "YYYY-MM-DDTHH:MM:SS" ou "YYYY-MM-DD" ou null,\n'
         '  "chave_acesso": string (44 dígitos ou null),\n'
         '  "e2e_id": string (ID/Código E2E da transação PIX iniciando com E..., ou null),\n'
         '  "forma_pagamento": string,\n'
@@ -1200,6 +1261,7 @@ def extract_nfce_with_ai(
         '  "itens": [{"descricao": string, "quantidade": number, "valor_unitario": number, "valor_total": number}]\n'
         "}\n"
         "Regras:\n"
+        f"- Data de referência de hoje: {today_local.isoformat()} (ano corrente {today_local.year}). Se o comprovante exibir apenas dia/mês sem ano explícito (ex.: 02/12 ou 02 dez), use o ano {today_local.year}; se não houver data visível, use null.\n"
         "- Para prints de PIX, transferência ou comprovante bancário sem tributos, use tributo_federal/estadual/municipal/total = 0 e informe em emitente_nome o recebedor/estabelecimento (ou remetente se for PIX recebido).\n"
         "- Use type=\"income\" apenas quando o comprovante mostrar claramente entrada/recebimento para o titular (ex.: \"Pix recebido\", \"Você recebeu\", \"Transferência recebida\", \"Crédito em conta\"). Para compras, cupons NFC-e ou pagamentos/PIX enviado, use type=\"expense\".\n"
         "- Se o cupom trouxer apenas o total aproximado de tributos (Lei 12.741/IBPT) sem detalhar Federal/Estadual/Municipal, preencha os três com 0 e coloque o valor em tributo_total.\n"
