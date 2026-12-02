@@ -84,7 +84,7 @@ def _extract_receipt_payload(request, data) -> dict:
     text = (data.get("text") or "").strip()
     image_b64 = (data.get("image_base64") or "").strip()
     mime_type = (data.get("mime_type") or "image/jpeg").strip()
-    uploaded = request.FILES.get("image")
+    uploaded = request.FILES.get("image") or request.FILES.get("file")
 
     if url:
         return extract_nfce_from_url(url)

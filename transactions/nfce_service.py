@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import ipaddress
 import json
 import re
@@ -13,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from PIL import Image, ImageOps
 import requests
 from bs4 import BeautifulSoup
 from django.conf import settings
@@ -857,19 +859,31 @@ def _resolve_provider_order() -> list[str]:
     return [p for p in ordered if keys.get(p)]
 
 
+RETIRED_GEMINI_MODEL_TOKENS = ("gemini-1.0", "gemini-1.5", "gemini-pro", "gemini-2.0-flash-exp")
+
+
+def _is_valid_gemini_model(model_name: str) -> bool:
+    lowered = (model_name or "").strip().lower()
+    if not lowered or "gemini" not in lowered:
+        return False
+    return not any(token in lowered for token in RETIRED_GEMINI_MODEL_TOKENS)
+
+
 def _resolve_vision_model(provider: str) -> str:
     explicit_nfce_model = (getattr(settings, "NFCE_VISION_MODEL", "") or "").strip()
-    if explicit_nfce_model:
-        return explicit_nfce_model
-
     configured = (getattr(settings, "AI_MODEL", "") or "").strip()
-    lowered = configured.lower()
 
     if provider == "gemini":
-        if configured and "gemini" in lowered:
+        if explicit_nfce_model and _is_valid_gemini_model(explicit_nfce_model):
+            return explicit_nfce_model
+        if configured and _is_valid_gemini_model(configured):
             return configured
         return "gemini-2.5-flash"
 
+    if explicit_nfce_model:
+        return explicit_nfce_model
+
+    lowered = configured.lower()
     if provider == "openai":
         if configured and not any(x in lowered for x in ("gemini", "llama", "qwen", "mistral", "ollama")):
             return configured.split("/", 1)[-1] if configured.startswith("openai/") else configured
@@ -881,6 +895,44 @@ def _resolve_vision_model(provider: str) -> str:
         return "openai/gpt-5.5"
 
     return configured
+
+
+def _sniff_image_mime(image_bytes: bytes, declared_mime: str = "") -> str:
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if image_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    clean = (declared_mime or "").split(";")[0].strip().lower()
+    return "image/jpeg" if clean == "image/jpg" else clean
+
+
+def _prepare_receipt_image(image_bytes: bytes, mime_type: str) -> tuple[bytes, str]:
+    detected = _sniff_image_mime(image_bytes, mime_type)
+    if detected in {"image/jpeg", "image/png", "image/webp"}:
+        return image_bytes, detected
+
+    # Se vier HEIC/GIF/BMP/application/octet-stream (ex.: print mobile sem MIME), normaliza via Pillow
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            elif img.mode == "L":
+                img = img.convert("RGB")
+            img.thumbnail((1600, 1600))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85, optimize=True)
+            return buf.getvalue(), "image/jpeg"
+    except Exception as exc:
+        if detected and detected not in ALLOWED_RECEIPT_MIME_TYPES:
+            raise NfceExtractionError(
+                "Formato de imagem não suportado. Envie JPG, PNG ou WebP."
+            ) from exc
+        return image_bytes, detected or "image/jpeg"
 
 
 def _extract_provider_error_detail(resp: requests.Response) -> str:
@@ -920,13 +972,10 @@ def extract_nfce_with_ai(
             raise NfceExtractionError("A imagem enviada está vazia.")
         if len(image_bytes) > MAX_RECEIPT_IMAGE_BYTES:
             raise NfceExtractionError("A imagem excede o limite de 10 MB.")
-        clean_mime = (mime_type or "image/jpeg").split(";")[0].strip().lower()
-        if clean_mime not in ALLOWED_RECEIPT_MIME_TYPES:
-            raise NfceExtractionError("Formato de imagem não suportado. Envie JPG, PNG ou WebP.")
-        mime_type = "image/jpeg" if clean_mime == "image/jpg" else clean_mime
+        image_bytes, mime_type = _prepare_receipt_image(image_bytes, mime_type)
 
     prompt = (
-        "Extraia os dados fiscais deste cupom fiscal / NFC-e / print de comprovante brasileiro e responda "
+        "Extraia os dados financeiros/fiscais deste cupom fiscal, NFC-e ou print de comprovante (PIX, cartão, transferência ou loja) brasileiro e responda "
         "EXCLUSIVAMENTE com um JSON válido (sem markdown), com as chaves:\n"
         "{\n"
         '  "valor_total": number,\n'
@@ -945,11 +994,12 @@ def extract_nfce_with_ai(
         '  "itens": [{"descricao": string, "quantidade": number, "valor_unitario": number, "valor_total": number}]\n'
         "}\n"
         "Regras:\n"
+        "- Para prints de PIX, transferência ou comprovante bancário sem tributos, use tributo_federal/estadual/municipal/total = 0 e informe em emitente_nome o recebedor/estabelecimento.\n"
         "- Se o cupom trouxer apenas o total aproximado de tributos (Lei 12.741/IBPT) sem detalhar Federal/Estadual/Municipal, preencha os três com 0 e coloque o valor em tributo_total.\n"
         "- Se trouxer Federal, Estadual e Municipal, informe cada um e some em tributo_total.\n"
         "- tributo_total NUNCA pode ser maior que valor_total nem confundido com nº da nota, protocolo, CEP ou código IBPT.\n"
         "- Não abrevie nem corte emitente_nome.\n"
-        "- Defina confidence=\"low\" se a imagem estiver cortada, borrada, ilegível ou sem valor total/estabelecimento claros; caso contrário, confidence=\"high\".\n"
+        "- Defina confidence=\"low\" apenas se a imagem estiver cortada, borrada, ilegível ou sem valor total/estabelecimento/recebedor claros; caso contrário, confidence=\"high\".\n"
         "- Use 0 para valores numéricos não encontrados."
     )
     if text:
@@ -1009,7 +1059,11 @@ def extract_nfce_with_ai(
 
     try:
         parsed = json.loads(_strip_json_fences(raw_json_str or ""))
-    except json.JSONDecodeError as exc:
+        if isinstance(parsed, list) and len(parsed) > 0:
+            parsed = parsed[0]
+        if not isinstance(parsed, dict):
+            raise ValueError("Estrutura JSON inesperada.")
+    except (json.JSONDecodeError, ValueError) as exc:
         if text:
             return parse_nfce_text(text)
         raise NfceExtractionError(f"Resposta da IA não retornou JSON válido: {exc}") from exc
@@ -1071,20 +1125,32 @@ def _call_gemini_vision(
                 }
             }
         )
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
+    }
     resp = requests.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
-        json={
-            "contents": [{"parts": parts}],
-            "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
-        },
-        timeout=30,
+        json=payload,
+        timeout=35,
     )
+    if resp.status_code == 404 and model != "gemini-2.5-flash":
+        resp = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}",
+            json=payload,
+            timeout=35,
+        )
     if resp.status_code >= 400:
         detail = _extract_provider_error_detail(resp)
         suffix = f": {detail}" if detail else ""
         raise NfceExtractionError(f"Gemini retornou erro ({resp.status_code}){suffix}.")
     data = resp.json()
-    return data["candidates"][0]["content"]["parts"][0]["text"]
+    try:
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise NfceExtractionError(
+            "Gemini não retornou conteúdo legível para esta imagem."
+        ) from exc
 
 
 def normalize_ai_nfce_dict(

@@ -314,7 +314,9 @@ class NfceExtractSerializer(serializers.Serializer):
         text = (attrs.get("text") or "").strip()
         image_b64 = (attrs.get("image_base64") or "").strip()
         request = self.context.get("request")
-        has_file = bool(request and request.FILES.get("image"))
+        has_file = bool(
+            request and (request.FILES.get("image") or request.FILES.get("file"))
+        )
         if not any([url, text, image_b64, has_file]):
             raise serializers.ValidationError(
                 "Informe a URL do QR Code, uma imagem do cupom ou o texto da NFC-e."

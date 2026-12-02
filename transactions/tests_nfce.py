@@ -764,3 +764,76 @@ class NfceApiTests(TestCase):
         self.assertEqual(res.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
         self.assertIn("Gemini retornou erro (400): API key not valid", res.data["detail"])
 
+    @override_settings(
+        AI_PROVIDER="ollama",
+        AI_MODEL="gemini-1.5-flash",
+        NFCE_VISION_MODEL="",
+        GEMINI_API_KEY="AIzaTestKey",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_extract_receipt_ignores_retired_gemini_model_and_accepts_octet_stream_png(
+        self, mock_post
+    ):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": '{"emitente_nome":"NUBANK PIX","valor_total":37.50,"tributo_total":0,"forma_pagamento":"Pix","data_emissao":"2026-12-01","confidence":"high"}'
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = mock_resp
+
+        png_magic = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        uploaded = SimpleUploadedFile(
+            "print-pix.bin",
+            png_magic,
+            content_type="application/octet-stream",
+        )
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image": uploaded, "auto_save": "true"},
+            format="multipart",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res.data["saved"])
+        self.assertEqual(res.data["transaction"]["title"], "NUBANK PIX")
+        called_url = mock_post.call_args.args[0]
+        self.assertIn("gemini-2.5-flash:generateContent", called_url)
+        parts = mock_post.call_args.kwargs["json"]["contents"][0]["parts"]
+        self.assertEqual(parts[1]["inline_data"]["mime_type"], "image/png")
+
+    @override_settings(
+        AI_PROVIDER="gemini",
+        GEMINI_API_KEY="AIzaTestKey",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_extract_receipt_handles_empty_gemini_candidates_as_422(self, mock_post):
+        empty_resp = MagicMock()
+        empty_resp.status_code = 200
+        empty_resp.json.return_value = {"candidates": [{"finishReason": "SAFETY"}]}
+        mock_post.return_value = empty_resp
+
+        png_magic = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image": SimpleUploadedFile("p.png", png_magic, content_type="image/png")},
+            format="multipart",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
+        self.assertIn("não retornou conteúdo legível", res.data["detail"])
+
+
