@@ -1756,5 +1756,223 @@ class NfceApiTests(TestCase):
         )
         self.assertEqual(rec_404.status_code, status.HTTP_404_NOT_FOUND)
 
+    def test_accounts_crud_balance_and_credit_card_invoice_cycle(self):
+        acc_res = self.client.post(
+            "/api/transactions/accounts/",
+            {
+                "name": "Conta Nubank",
+                "type": "checking",
+                "initial_balance": "1000.00",
+            },
+            format="json",
+        )
+        self.assertEqual(acc_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(acc_res.data["institution"], "nubank")
+        checking_id = acc_res.data["id"]
+
+        card_res = self.client.post(
+            "/api/transactions/accounts/",
+            {
+                "name": "Cartão Itaú",
+                "type": "credit_card",
+                "credit_limit": "5000.00",
+                "closing_day": 10,
+                "due_day": 17,
+            },
+            format="json",
+        )
+        self.assertEqual(card_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(card_res.data["institution"], "itau")
+        card_id = card_res.data["id"]
+
+        # Movimentações na conta corrente (+200, -50) -> saldo esperado = 1150.00
+        self.client.post(
+            self.tx_url,
+            {
+                "title": "Freela",
+                "amount": "200.00",
+                "category": "salario",
+                "type": "income",
+                "date": "2026-12-01",
+                "description": "Freela",
+                "account": checking_id,
+            },
+            format="json",
+        )
+        self.client.post(
+            self.tx_url,
+            {
+                "title": "Cafe",
+                "amount": "50.00",
+                "category": "alimentacao",
+                "type": "expense",
+                "date": "2026-12-02",
+                "description": "Cafe",
+                "account": checking_id,
+            },
+            format="json",
+        )
+        # Compra antes do fechamento dia 10 (fatura 2026-12) e outra após dia 10 (fatura 2027-01)
+        self.client.post(
+            self.tx_url,
+            {
+                "title": "Compra Fatura Dez",
+                "amount": "300.00",
+                "category": "alimentacao",
+                "type": "expense",
+                "date": "2026-12-05",
+                "description": "Compra Fatura Dez",
+                "account": card_id,
+            },
+            format="json",
+        )
+        self.client.post(
+            self.tx_url,
+            {
+                "title": "Compra Fatura Jan",
+                "amount": "120.00",
+                "category": "alimentacao",
+                "type": "expense",
+                "date": "2026-12-15",
+                "description": "Compra Fatura Jan",
+                "account": card_id,
+            },
+            format="json",
+        )
+
+        list_acc = self.client.get("/api/transactions/accounts/?month=2026-12")
+        self.assertEqual(list_acc.status_code, status.HTTP_200_OK)
+        checking_data = next(a for a in list_acc.data if a["id"] == checking_id)
+        card_data = next(a for a in list_acc.data if a["id"] == card_id)
+        self.assertEqual(checking_data["current_balance"], "1150.00")
+        self.assertEqual(card_data["current_invoice_amount"], "300.00")
+        self.assertEqual(card_data["available_limit"], "4700.00")
+
+        inv_txs = self.client.get(f"{self.tx_url}?account={card_id}&invoice_month=2026-12")
+        self.assertEqual(inv_txs.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(inv_txs.data), 1)
+        self.assertEqual(inv_txs.data[0]["title"], "Compra Fatura Dez")
+
+    @patch("transactions.views._extract_receipt_payload_from_prepared")
+    def test_receipt_extraction_detects_bank_links_account_and_generates_installments(
+        self, mock_extract
+    ):
+        from .models import Account
+
+        checking_nu = Account.objects.create(
+            user=self.user,
+            name="Conta Nubank",
+            type=Account.TYPE_CHECKING,
+            institution="nubank",
+        )
+        card_nu = Account.objects.create(
+            user=self.user,
+            name="Cartão Nubank",
+            type=Account.TYPE_CREDIT_CARD,
+            institution="nubank",
+            closing_day=10,
+            due_day=17,
+        )
+
+        mock_extract.return_value = {
+            "type": "expense",
+            "valor_total": Decimal("419.70"),
+            "tributo_federal": Decimal("0.00"),
+            "tributo_estadual": Decimal("0.00"),
+            "tributo_municipal": Decimal("0.00"),
+            "tributo_total": Decimal("0.00"),
+            "emitente_nome": "LOJA ELETRONICOS ONLINE",
+            "emitente_cnpj": "",
+            "data_emissao": None,
+            "date": "2026-12-05",
+            "chave_acesso": None,
+            "pix_e2e_id": None,
+            "forma_pagamento": "Cartão de Crédito 3x de R$ 139,90",
+            "bank_hint": "nubank",
+            "installment_count": 3,
+            "installment_number": 1,
+            "itens": [],
+            "nfce_url": "",
+            "category": "outros",
+            "source": "ai_vision",
+            "confidence": "high",
+        }
+
+        res = self.client.post(
+            self.import_receipt_url,
+            {
+                "image": SimpleUploadedFile(
+                    "nubank-3x.png",
+                    b"\x89PNG\r\n\x1a\n" + b"nubank-installments-receipt",
+                    content_type="image/png",
+                ),
+                "auto_save": "true",
+            },
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res.data["saved"])
+        self.assertEqual(res.data["suggested_account_id"], card_nu.id)
+        self.assertNotEqual(res.data["suggested_account_id"], checking_nu.id)
+        self.assertEqual(res.data["created_installments_count"], 3)
+        self.assertEqual(res.data["transaction"]["account"], card_nu.id)
+        self.assertEqual(res.data["transaction"]["amount"], "139.90")
+        self.assertEqual(res.data["transaction"]["installment_number"], 1)
+        self.assertEqual(res.data["transaction"]["installment_count"], 3)
+
+        group_id = res.data["transaction"]["installment_group_id"]
+        series = list(
+            Transaction.objects.filter(user=self.user, installment_group_id=group_id).order_by(
+                "installment_number"
+            )
+        )
+        self.assertEqual(len(series), 3)
+        self.assertEqual([t.date.isoformat() for t in series], ["2026-12-05", "2027-01-05", "2027-02-05"])
+        self.assertEqual([str(t.amount) for t in series], ["139.90", "139.90", "139.90"])
+
+    def test_manual_installments_clamp_month_end_and_delete_group(self):
+        from .models import Account
+
+        card = Account.objects.create(
+            user=self.user,
+            name="Cartão Inter",
+            type=Account.TYPE_CREDIT_CARD,
+            institution="inter",
+        )
+        res = self.client.post(
+            self.tx_url,
+            {
+                "title": "Notebook Loja",
+                "amount": "100.00",
+                "category": "outros",
+                "type": "expense",
+                "date": "2026-01-31",
+                "description": "Compra notebook",
+                "account": card.id,
+                "installment_count": 3,
+                "installment_number": 1,
+                "installment_amount_mode": "per_installment",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        group_id = res.data["installment_group_id"]
+        series = list(
+            Transaction.objects.filter(user=self.user, installment_group_id=group_id).order_by(
+                "installment_number"
+            )
+        )
+        self.assertEqual(len(series), 3)
+        self.assertEqual([t.date.isoformat() for t in series], ["2026-01-31", "2026-02-28", "2026-03-31"])
+        self.assertEqual([t.account_id for t in series], [card.id, card.id, card.id])
+
+        del_res = self.client.delete(f"{self.tx_url}{series[0].id}/?scope=group")
+        self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertEqual(
+            Transaction.objects.filter(user=self.user, installment_group_id=group_id).count(),
+            0,
+        )
+
+
 
 

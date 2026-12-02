@@ -21,7 +21,7 @@ from gamification.services import (
     handle_event,
 )
 
-from .models import Transaction
+from .models import Account, Transaction
 from .nfce_service import (
     NfceExtractionError,
     NfceRateLimitError,
@@ -31,7 +31,13 @@ from .nfce_service import (
     extract_nfce_with_ai,
     extract_pix_e2e_id,
 )
+from .phase2_service import (
+    create_installment_series,
+    get_credit_card_invoice_range,
+    match_user_account_for_receipt,
+)
 from .serializers import (
+    AccountSerializer,
     ImportReceiptSerializer,
     NfceExtractSerializer,
     TransactionSerializer,
@@ -233,6 +239,60 @@ def _extract_receipt_payload(request, data) -> dict:
     return _extract_receipt_payload_from_prepared(prepared)
 
 
+class AccountViewSet(viewsets.ModelViewSet):
+    """CRUD de contas, carteiras e cartões de crédito do usuário autenticado."""
+
+    serializer_class = AccountSerializer
+    permission_classes = [IsAuthenticated]
+
+    def _resolve_target_month(self) -> tuple[int, int]:
+        now = timezone.localdate()
+        month_param = (self.request.query_params.get("month") or "").strip()
+        if month_param:
+            try:
+                parsed = datetime.strptime(month_param, "%Y-%m")
+                return parsed.year, parsed.month
+            except ValueError:
+                pass
+        return now.year, now.month
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        year, month = self._resolve_target_month()
+        ctx["invoice_year"] = year
+        ctx["invoice_month"] = month
+        return ctx
+
+    def get_queryset(self):
+        return (
+            Account.objects.filter(user=self.request.user)
+            .annotate(
+                _income_sum=Sum(
+                    "transactions__amount",
+                    filter=Q(
+                        transactions__type__in=[
+                            Transaction.TYPE_INCOME,
+                            Transaction.TYPE_ADJUSTMENT_CREDIT,
+                        ]
+                    ),
+                ),
+                _expense_sum=Sum(
+                    "transactions__amount",
+                    filter=Q(
+                        transactions__type__in=[
+                            Transaction.TYPE_EXPENSE,
+                            Transaction.TYPE_ADJUSTMENT_DEBIT,
+                        ]
+                    ),
+                ),
+                _tx_count=Count("transactions__id"),
+            )
+        )
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
 class TransactionViewSet(viewsets.ModelViewSet):
 
     serializer_class = TransactionSerializer
@@ -242,7 +302,7 @@ class TransactionViewSet(viewsets.ModelViewSet):
         qs = (
             Transaction.objects
             .filter(user=self.request.user)
-            .select_related("category_fk")
+            .select_related("category_fk", "account")
             .defer("receipt_thumbnail")
             .annotate(
                 _has_receipt=Case(
@@ -260,6 +320,9 @@ class TransactionViewSet(viewsets.ModelViewSet):
         category = (params.get("category") or "").strip()
         start_date = (params.get("start_date") or "").strip()
         end_date = (params.get("end_date") or "").strip()
+        account_param = (params.get("account") or "").strip()
+        invoice_month_param = (params.get("invoice_month") or "").strip()
+        installment_group_param = (params.get("installment_group_id") or "").strip()
 
         if tx_type:
             qs = qs.filter(type=tx_type)
@@ -269,16 +332,69 @@ class TransactionViewSet(viewsets.ModelViewSet):
             qs = qs.filter(date__gte=start_date)
         if end_date:
             qs = qs.filter(date__lte=end_date)
+
+        selected_account = None
+        if account_param == "none":
+            qs = qs.filter(account__isnull=True)
+        elif account_param.isdigit():
+            selected_account = Account.objects.filter(
+                user=self.request.user, pk=int(account_param)
+            ).first()
+            qs = qs.filter(account_id=int(account_param))
+
+        if installment_group_param:
+            qs = qs.filter(installment_group_id=installment_group_param)
+
+        if invoice_month_param:
+            try:
+                parsed_inv = datetime.strptime(invoice_month_param, "%Y-%m")
+                if (
+                    selected_account is not None
+                    and selected_account.type == Account.TYPE_CREDIT_CARD
+                    and selected_account.closing_day
+                ):
+                    inv_start, inv_end = get_credit_card_invoice_range(
+                        parsed_inv.year,
+                        parsed_inv.month,
+                        selected_account.closing_day,
+                    )
+                    qs = qs.filter(date__gte=inv_start, date__lte=inv_end)
+                else:
+                    qs = qs.filter(date__year=parsed_inv.year, date__month=parsed_inv.month)
+            except ValueError:
+                pass
         return qs
 
     def perform_create(self, serializer):
-        serializer.save(user=self.request.user)
+        amount_mode = str(
+            self.request.data.get("installment_amount_mode") or "per_installment"
+        ).strip()
+        with transaction.atomic():
+            instance = serializer.save(user=self.request.user)
+            inst_count = instance.installment_count or 1
+            if inst_count > 1:
+                create_installment_series(
+                    first_instance=instance,
+                    installment_count=inst_count,
+                    installment_number=instance.installment_number or 1,
+                    amount_mode=amount_mode,
+                )
 
         handle_event(
             EVENT_TRANSACTION_CREATED,
             self.request.user,
-            serializer.instance,
+            instance,
         )
+
+    def perform_destroy(self, instance):
+        scope = (self.request.query_params.get("scope") or "").strip().lower()
+        if scope == "group" and instance.installment_group_id:
+            Transaction.objects.filter(
+                user=self.request.user,
+                installment_group_id=instance.installment_group_id,
+            ).delete()
+            return
+        instance.delete()
 
     @action(
         detail=False,
@@ -439,6 +555,12 @@ class NfceExtractAPIView(APIView):
             extracted["existing_transaction"] = TransactionSerializer(
                 existing_tx, context={"request": request}
             ).data
+
+        matched_acc, match_reason = match_user_account_for_receipt(request.user, extracted)
+        if matched_acc is not None:
+            extracted["suggested_account_id"] = matched_acc.id
+            extracted["suggested_account_name"] = matched_acc.name
+            extracted["suggested_account_reason"] = match_reason
         return Response(extracted, status=status.HTTP_200_OK)
 
 
@@ -461,6 +583,8 @@ class NfceImportAPIView(APIView):
                 {"detail": str(exc)},
                 status=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
+
+        amount_mode = str(payload.pop("installment_amount_mode", "split_total") or "split_total")
 
         for helper_key in (
             "image",
@@ -496,7 +620,18 @@ class NfceImportAPIView(APIView):
         if thumb_bytes:
             save_kwargs["receipt_thumbnail"] = thumb_bytes
             save_kwargs["receipt_mime_type"] = thumb_mime
-        instance = serializer.save(**save_kwargs)
+
+        with transaction.atomic():
+            instance = serializer.save(**save_kwargs)
+            inst_count = instance.installment_count or 1
+            if inst_count > 1:
+                create_installment_series(
+                    first_instance=instance,
+                    installment_count=inst_count,
+                    installment_number=instance.installment_number or 1,
+                    amount_mode=amount_mode,
+                )
+
         handle_event(EVENT_TRANSACTION_CREATED, request.user, instance)
         return Response(
             TransactionSerializer(instance, context={"request": request}).data,
@@ -582,6 +717,21 @@ class ImportReceiptAPIView(APIView):
         if prepared["stored_hash"]:
             extracted["receipt_hash"] = prepared["stored_hash"]
 
+        matched_acc, match_reason = match_user_account_for_receipt(request.user, extracted)
+        explicit_account_id = serializer.validated_data.get("account")
+        resolved_account = None
+        if explicit_account_id is not None:
+            resolved_account = Account.objects.filter(
+                user=request.user, pk=explicit_account_id
+            ).first()
+        elif matched_acc is not None:
+            resolved_account = matched_acc
+
+        if matched_acc is not None:
+            extracted["suggested_account_id"] = matched_acc.id
+            extracted["suggested_account_name"] = matched_acc.name
+            extracted["suggested_account_reason"] = match_reason
+
         chave = extracted.get("chave_acesso")
         pix_e2e_id = extracted.get("pix_e2e_id")
         existing_tx, duplicate_reason, duplicate_layer = _find_existing_receipt_duplicate(
@@ -632,6 +782,9 @@ class ImportReceiptAPIView(APIView):
                     "already_imported": already_imported,
                     "duplicate_reason": duplicate_reason,
                     "receipt_hash": prepared["stored_hash"],
+                    "suggested_account_id": matched_acc.id if matched_acc else None,
+                    "suggested_account_name": matched_acc.name if matched_acc else None,
+                    "suggested_account_reason": match_reason or None,
                     "existing_transaction": (
                         TransactionSerializer(existing_tx, context={"request": request}).data
                         if existing_tx is not None
@@ -651,6 +804,9 @@ class ImportReceiptAPIView(APIView):
             else Transaction.TYPE_EXPENSE
         )
         desc_prefix = "Comprovante" if tx_type == Transaction.TYPE_INCOME else "NFC-e"
+        explicit_inst = serializer.validated_data.get("installment_count")
+        inst_count = explicit_inst or extracted.get("installment_count")
+        inst_num = extracted.get("installment_number") or (1 if inst_count and inst_count > 1 else None)
         tx_payload = {
             "title": emitente[:150],
             "amount": extracted["valor_total"],
@@ -672,6 +828,9 @@ class ImportReceiptAPIView(APIView):
             "category": extracted.get("category") or "outros",
             "type": tx_type,
             "description": f"{desc_prefix} · {emitente}" + (f" ({pag})" if pag else ""),
+            "account": resolved_account.id if resolved_account is not None else None,
+            "installment_count": inst_count if inst_count and inst_count > 1 else None,
+            "installment_number": inst_num if inst_count and inst_count > 1 else None,
         }
 
         thumb_bytes, thumb_mime = build_receipt_thumbnail(prepared["image_bytes"])
@@ -685,9 +844,19 @@ class ImportReceiptAPIView(APIView):
         if thumb_bytes:
             save_kwargs["receipt_thumbnail"] = thumb_bytes
             save_kwargs["receipt_mime_type"] = thumb_mime
+        created_series: list[Transaction] = []
         try:
             with transaction.atomic():
                 instance = tx_serializer.save(**save_kwargs)
+                if inst_count and inst_count > 1:
+                    created_series = create_installment_series(
+                        first_instance=instance,
+                        installment_count=inst_count,
+                        installment_number=inst_num or 1,
+                        amount_mode="split_total",
+                    )
+                else:
+                    created_series = [instance]
         except IntegrityError:
             dup_msg = "Esta NFC-e já foi importada anteriormente."
             extracted["already_imported"] = True
@@ -730,6 +899,10 @@ class ImportReceiptAPIView(APIView):
                 "confidence": confidence,
                 "already_imported": False,
                 "duplicate_reason": "",
+                "suggested_account_id": matched_acc.id if matched_acc else None,
+                "suggested_account_name": matched_acc.name if matched_acc else None,
+                "suggested_account_reason": match_reason or None,
+                "created_installments_count": len(created_series),
                 "extracted": extracted,
                 "transaction": TransactionSerializer(
                     instance,

@@ -716,6 +716,11 @@ def parse_nfce_xml(xml_content: str, url: str = "") -> dict[str, Any]:
                 }
             )
 
+    from .phase2_service import detect_bank_hint, detect_installment_info
+
+    bank_hint = detect_bank_hint(emitente_nome, forma_pagamento, inf_cpl)
+    inst_count, inst_num, _ = detect_installment_info(None, None, forma_pagamento, inf_cpl)
+
     category = infer_category_from_nfce(emitente_nome, itens)
     return _finalize_nfce_payload(
         {
@@ -731,6 +736,9 @@ def parse_nfce_xml(xml_content: str, url: str = "") -> dict[str, Any]:
             "chave_acesso": chave,
             "pix_e2e_id": None,
             "forma_pagamento": forma_pagamento,
+            "bank_hint": bank_hint,
+            "installment_count": inst_count,
+            "installment_number": inst_num,
             "itens": itens,
             "nfce_url": url,
             "category": category,
@@ -871,6 +879,11 @@ def parse_nfce_html(html_content: str, url: str = "") -> dict[str, Any]:
             }
         )
 
+    from .phase2_service import detect_bank_hint, detect_installment_info
+
+    bank_hint = detect_bank_hint(emitente_nome, forma_pagamento, obs_text)
+    inst_count, inst_num, _ = detect_installment_info(None, None, forma_pagamento, obs_text)
+
     category = infer_category_from_nfce(emitente_nome, itens)
     return _finalize_nfce_payload(
         {
@@ -886,6 +899,9 @@ def parse_nfce_html(html_content: str, url: str = "") -> dict[str, Any]:
             "chave_acesso": chave,
             "pix_e2e_id": extract_pix_e2e_id(full_text),
             "forma_pagamento": forma_pagamento,
+            "bank_hint": bank_hint,
+            "installment_count": inst_count,
+            "installment_number": inst_num,
             "itens": itens,
             "nfce_url": url,
             "category": category,
@@ -938,6 +954,13 @@ def parse_nfce_text(raw_text: str) -> dict[str, Any]:
             forma_pagamento = kw
             break
 
+    from .phase2_service import detect_bank_hint, detect_installment_info
+
+    bank_hint = detect_bank_hint(text, emitente_nome, forma_pagamento)
+    inst_count, inst_num, per_amount = detect_installment_info(None, None, text, forma_pagamento)
+    if valor_total == Decimal("0.00") and inst_count and per_amount:
+        valor_total = (per_amount * inst_count).quantize(Decimal("0.01"))
+
     category = infer_category_from_nfce(emitente_nome, [])
     tx_type = infer_receipt_transaction_type(None, text)
     return _finalize_nfce_payload(
@@ -955,6 +978,9 @@ def parse_nfce_text(raw_text: str) -> dict[str, Any]:
             "chave_acesso": chave,
             "pix_e2e_id": pix_e2e_id,
             "forma_pagamento": forma_pagamento,
+            "bank_hint": bank_hint,
+            "installment_count": inst_count,
+            "installment_number": inst_num,
             "itens": [],
             "nfce_url": "",
             "category": category,
@@ -1323,6 +1349,9 @@ def extract_nfce_with_ai(
         '  "chave_acesso": string (44 dígitos ou null),\n'
         '  "e2e_id": string (ID/Código E2E da transação PIX iniciando com E..., ou null),\n'
         '  "forma_pagamento": string,\n'
+        '  "banco_detectado": string (nome do banco/carteira/cartão visível, ex.: "Nubank", "Itaú", "Inter", ou null),\n'
+        '  "parcelas": number (total de parcelas se parcelado, ex.: 3 para "3x de R$ 139,90", ou null),\n'
+        '  "parcela_atual": number (parcela atual se indicada, ex.: 1 em "1/3", ou null),\n'
         '  "categoria": "alimentacao|transporte|moradia|saude|educacao|lazer|investimentos|outros",\n'
         '  "confidence": "high" | "low",\n'
         '  "confidence_reason": string,\n'
@@ -1331,6 +1360,8 @@ def extract_nfce_with_ai(
         "Regras:\n"
         f"- Data de referência de hoje: {today_local.isoformat()} (ano corrente {today_local.year}). Se o comprovante exibir apenas dia/mês sem ano explícito (ex.: 02/12 ou 02 dez), use o ano {today_local.year}; se não houver data visível, use null.\n"
         "- Para prints de PIX, transferência ou comprovante bancário sem tributos, use tributo_federal/estadual/municipal/total = 0 e informe em emitente_nome o recebedor/estabelecimento (ou remetente se for PIX recebido).\n"
+        "- Se houver indicação de parcelamento (ex.: 3x de R$ 139,90 ou Parcelado em 6x), informe parcelas=N (ex.: 3) e valor_total como o valor TOTAL da compra (ex.: 419.70).\n"
+        "- Identifique em banco_detectado o banco/instituição ou carteira visível no cabeçalho/rodapé (ex.: Nubank, Itaú, Inter, Bradesco, Santander, Banco do Brasil, Caixa, C6 Bank, PicPay, Mercado Pago).\n"
         "- Use type=\"income\" apenas quando o comprovante mostrar claramente entrada/recebimento para o titular (ex.: \"Pix recebido\", \"Você recebeu\", \"Transferência recebida\", \"Crédito em conta\"). Para compras, cupons NFC-e ou pagamentos/PIX enviado, use type=\"expense\".\n"
         "- Se o cupom trouxer apenas o total aproximado de tributos (Lei 12.741/IBPT) sem detalhar Federal/Estadual/Municipal, preencha os três com 0 e coloque o valor em tributo_total.\n"
         "- Se trouxer Federal, Estadual e Municipal, informe cada um e some em tributo_total.\n"
@@ -1682,6 +1713,34 @@ def normalize_ai_nfce_dict(
     chave = extract_chave_acesso(str(raw.get("chave_acesso") or "")) or extract_chave_acesso(nfce_url)
     pix_e2e_id = extract_pix_e2e_id(str(raw.get("e2e_id") or raw.get("pix_e2e_id") or ""))
     forma_pagamento = str(raw.get("forma_pagamento") or "").strip()[:80]
+    from .phase2_service import detect_bank_hint, detect_installment_info
+
+    bank_hint = detect_bank_hint(
+        str(raw.get("banco_detectado") or ""),
+        str(raw.get("bank_hint") or ""),
+        source_text,
+        emitente_nome,
+        forma_pagamento,
+        str(raw.get("confidence_reason") or ""),
+    )
+    inst_count, inst_num, per_amount = detect_installment_info(
+        raw.get("parcelas") or raw.get("installment_count"),
+        raw.get("parcela_atual") or raw.get("installment_number"),
+        forma_pagamento,
+        source_text,
+        str(raw.get("confidence_reason") or ""),
+    )
+    if inst_count and per_amount:
+        if valor_total == Decimal("0.00") or abs(valor_total - per_amount) <= Decimal("0.02"):
+            valor_total = (per_amount * inst_count).quantize(Decimal("0.01"))
+            tax_cap = valor_total if valor_total > Decimal("0.00") else None
+            tot = compute_tributo_total(
+                fed,
+                est,
+                mun,
+                parse_br_decimal(raw.get("tributo_total")),
+                max_amount=tax_cap,
+            )
 
     raw_itens = raw.get("itens") if isinstance(raw.get("itens"), list) else []
     itens: list[dict[str, Any]] = []
@@ -1730,6 +1789,9 @@ def normalize_ai_nfce_dict(
             "chave_acesso": chave,
             "pix_e2e_id": pix_e2e_id,
             "forma_pagamento": forma_pagamento,
+            "bank_hint": bank_hint,
+            "installment_count": inst_count,
+            "installment_number": inst_num,
             "itens": itens,
             "nfce_url": nfce_url,
             "category": cat,
@@ -1776,6 +1838,9 @@ def _finalize_nfce_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "pix_e2e_id": payload.get("pix_e2e_id") or None,
         "e2e_id": payload.get("pix_e2e_id") or None,
         "forma_pagamento": payload.get("forma_pagamento") or "",
+        "bank_hint": payload.get("bank_hint") or "",
+        "installment_count": payload.get("installment_count"),
+        "installment_number": payload.get("installment_number"),
         "itens": payload.get("itens") or [],
         "nfce_url": payload.get("nfce_url") or "",
         "category": payload.get("category") or "outros",

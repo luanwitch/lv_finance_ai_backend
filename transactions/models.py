@@ -43,6 +43,82 @@ def compute_tributo_total(
     return explicit_total
 
 
+class Account(models.Model):
+    TYPE_CHECKING = "checking"
+    TYPE_SAVINGS = "savings"
+    TYPE_WALLET = "wallet"
+    TYPE_CREDIT_CARD = "credit_card"
+
+    TYPE_CHOICES = (
+        (TYPE_CHECKING, "Conta Corrente"),
+        (TYPE_SAVINGS, "Poupança"),
+        (TYPE_WALLET, "Carteira / Dinheiro"),
+        (TYPE_CREDIT_CARD, "Cartão de Crédito"),
+    )
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="financial_accounts",
+    )
+    name = models.CharField(max_length=100)
+    type = models.CharField(
+        max_length=20,
+        choices=TYPE_CHOICES,
+        default=TYPE_CHECKING,
+    )
+    institution = models.CharField(
+        max_length=80,
+        blank=True,
+        default="",
+    )
+    initial_balance = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    credit_limit = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        default=None,
+    )
+    closing_day = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        default=None,
+    )
+    due_day = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        default=None,
+    )
+    color = models.CharField(
+        max_length=24,
+        blank=True,
+        default="#10b981",
+    )
+    icon = models.CharField(
+        max_length=32,
+        blank=True,
+        default="wallet",
+    )
+    is_default = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-is_default", "name", "id"]
+        indexes = [
+            models.Index(fields=["user"]),
+            models.Index(fields=["user", "type"]),
+        ]
+
+    def __str__(self):
+        return f"{self.name} ({self.get_type_display()})"
+
+
 class Transaction(models.Model):
     TYPE_INCOME = "income"
     TYPE_EXPENSE = "expense"
@@ -181,6 +257,29 @@ class Transaction(models.Model):
         blank=True,
         default="",
     )
+    account = models.ForeignKey(
+        "transactions.Account",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="transactions",
+    )
+    installment_count = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        default=None,
+    )
+    installment_number = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        default=None,
+    )
+    installment_group_id = models.UUIDField(
+        null=True,
+        blank=True,
+        default=None,
+        db_index=True,
+    )
 
     created_at = models.DateTimeField(
         auto_now_add=True,
@@ -202,6 +301,8 @@ class Transaction(models.Model):
             models.Index(fields=["user", "chave_acesso"]),
             models.Index(fields=["user", "receipt_hash"]),
             models.Index(fields=["user", "pix_e2e_id"]),
+            models.Index(fields=["user", "account"]),
+            models.Index(fields=["user", "installment_group_id"]),
         ]
 
         constraints = [
@@ -209,6 +310,11 @@ class Transaction(models.Model):
                 fields=["user", "chave_acesso"],
                 condition=Q(chave_acesso__isnull=False) & ~Q(chave_acesso=""),
                 name="unique_user_nfce_chave_acesso",
+            ),
+            models.UniqueConstraint(
+                fields=["user", "installment_group_id", "installment_number"],
+                condition=Q(installment_group_id__isnull=False) & Q(installment_number__isnull=False),
+                name="unique_user_installment_slot",
             ),
         ]
 

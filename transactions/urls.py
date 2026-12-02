@@ -2,6 +2,7 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
 from .views import (
+    AccountViewSet,
     ImportReceiptAPIView,
     NfceExtractAPIView,
     NfceImportAPIView,
@@ -10,6 +11,11 @@ from .views import (
 )
 
 router = DefaultRouter()
+router.register(
+    "accounts",
+    AccountViewSet,
+    basename="account",
+)
 router.register(
     "transactions",
     TransactionViewSet,

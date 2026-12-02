@@ -1,15 +1,149 @@
 from decimal import Decimal
 
+from django.db.models import Sum
+from django.utils import timezone
 from rest_framework import serializers
 
 from .categories import CATEGORY_MAP, CATEGORY_SLUGS
-from .models import Transaction, compute_tributo_total
+from .models import Account, Transaction, compute_tributo_total
 from .nfce_service import (
     extract_chave_acesso,
     normalize_cnpj,
     parse_br_decimal,
     parse_nfce_datetime,
 )
+from .phase2_service import detect_bank_hint, get_credit_card_invoice_range
+
+
+class AccountSerializer(serializers.ModelSerializer):
+    current_balance = serializers.SerializerMethodField()
+    current_invoice_amount = serializers.SerializerMethodField()
+    available_limit = serializers.SerializerMethodField()
+    transaction_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Account
+        fields = (
+            "id",
+            "name",
+            "type",
+            "institution",
+            "initial_balance",
+            "current_balance",
+            "credit_limit",
+            "closing_day",
+            "due_day",
+            "current_invoice_amount",
+            "available_limit",
+            "color",
+            "icon",
+            "is_default",
+            "transaction_count",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = (
+            "id",
+            "current_balance",
+            "current_invoice_amount",
+            "available_limit",
+            "transaction_count",
+            "created_at",
+            "updated_at",
+        )
+
+    def validate_name(self, value):
+        cleaned = str(value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("Informe o nome da conta ou cartão.")
+        return cleaned[:100]
+
+    def validate_closing_day(self, value):
+        if value is not None and (value < 1 or value > 31):
+            raise serializers.ValidationError("Dia de fechamento deve estar entre 1 e 31.")
+        return value
+
+    def validate_due_day(self, value):
+        if value is not None and (value < 1 or value > 31):
+            raise serializers.ValidationError("Dia de vencimento deve estar entre 1 e 31.")
+        return value
+
+    def validate_credit_limit(self, value):
+        if value is not None and value < Decimal("0.00"):
+            raise serializers.ValidationError("O limite do cartão não pode ser negativo.")
+        return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        raw_inst = attrs.get("institution")
+        if raw_inst:
+            attrs["institution"] = detect_bank_hint(raw_inst) or str(raw_inst).strip().lower()[:80]
+        elif self.instance is None or not self.instance.institution:
+            detected = detect_bank_hint(attrs.get("name") or (self.instance.name if self.instance else ""))
+            if detected:
+                attrs["institution"] = detected
+        return attrs
+
+    def _compute_sums(self, obj: Account) -> tuple[Decimal, Decimal, int]:
+        inc = getattr(obj, "_income_sum", None)
+        exp = getattr(obj, "_expense_sum", None)
+        cnt = getattr(obj, "_tx_count", None)
+        if inc is not None and exp is not None and cnt is not None:
+            return Decimal(inc or 0), Decimal(exp or 0), int(cnt or 0)
+        from django.db.models import Count, Q
+
+        agg = obj.transactions.aggregate(
+            inc=Sum(
+                "amount",
+                filter=Q(type__in=[Transaction.TYPE_INCOME, Transaction.TYPE_ADJUSTMENT_CREDIT]),
+            ),
+            exp=Sum(
+                "amount",
+                filter=Q(type__in=[Transaction.TYPE_EXPENSE, Transaction.TYPE_ADJUSTMENT_DEBIT]),
+            ),
+            cnt=Count("id"),
+        )
+        return (
+            Decimal(agg["inc"] or 0),
+            Decimal(agg["exp"] or 0),
+            int(agg["cnt"] or 0),
+        )
+
+    def get_current_balance(self, obj: Account) -> str:
+        inc, exp, _ = self._compute_sums(obj)
+        bal = (Decimal(obj.initial_balance or 0) + inc - exp).quantize(Decimal("0.01"))
+        return f"{bal:.2f}"
+
+    def get_current_invoice_amount(self, obj: Account) -> str:
+        if obj.type != Account.TYPE_CREDIT_CARD:
+            return "0.00"
+        annotated_inv = getattr(obj, "_invoice_sum", None)
+        if annotated_inv is not None:
+            return f"{Decimal(annotated_inv or 0).quantize(Decimal('0.01')):.2f}"
+        now = timezone.localdate()
+        year = int(self.context.get("invoice_year") or now.year)
+        month = int(self.context.get("invoice_month") or now.month)
+        start_d, end_d = get_credit_card_invoice_range(year, month, obj.closing_day)
+        from django.db.models import Q
+
+        agg = obj.transactions.filter(
+            date__gte=start_d,
+            date__lte=end_d,
+            type__in=[Transaction.TYPE_EXPENSE, Transaction.TYPE_ADJUSTMENT_DEBIT],
+        ).aggregate(total=Sum("amount"))
+        val = Decimal(agg["total"] or 0).quantize(Decimal("0.01"))
+        return f"{val:.2f}"
+
+    def get_available_limit(self, obj: Account) -> str | None:
+        if obj.type != Account.TYPE_CREDIT_CARD or obj.credit_limit is None:
+            return None
+        invoice_val = Decimal(self.get_current_invoice_amount(obj))
+        avail = (Decimal(obj.credit_limit) - invoice_val).quantize(Decimal("0.01"))
+        return f"{avail:.2f}"
+
+    def get_transaction_count(self, obj: Account) -> int:
+        _, _, cnt = self._compute_sums(obj)
+        return cnt
 
 
 class FlexibleDateTimeField(serializers.DateTimeField):
@@ -29,7 +163,35 @@ class FlexibleDateTimeField(serializers.DateTimeField):
 
 class TransactionSerializer(serializers.ModelSerializer):
     category_detail = serializers.SerializerMethodField()
+    account_detail = serializers.SerializerMethodField()
     has_receipt = serializers.SerializerMethodField()
+    account = serializers.PrimaryKeyRelatedField(
+        queryset=Account.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+    installment_count = serializers.IntegerField(
+        min_value=1,
+        max_value=48,
+        required=False,
+        allow_null=True,
+    )
+    installment_number = serializers.IntegerField(
+        min_value=1,
+        max_value=48,
+        required=False,
+        allow_null=True,
+    )
+    installment_group_id = serializers.UUIDField(
+        read_only=True,
+        allow_null=True,
+    )
+    installment_amount_mode = serializers.ChoiceField(
+        choices=("per_installment", "split_total"),
+        required=False,
+        default="per_installment",
+        write_only=True,
+    )
     amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
     title = serializers.CharField(max_length=150, required=False, allow_blank=True)
     tax_amount = serializers.DecimalField(
@@ -106,6 +268,12 @@ class TransactionSerializer(serializers.ModelSerializer):
             "nfce_url",
             "receipt_hash",
             "pix_e2e_id",
+            "account",
+            "account_detail",
+            "installment_count",
+            "installment_number",
+            "installment_group_id",
+            "installment_amount_mode",
             "has_receipt",
             "tax_amount",
             "created_at",
@@ -113,6 +281,7 @@ class TransactionSerializer(serializers.ModelSerializer):
         )
         read_only_fields = (
             "id",
+            "installment_group_id",
             "has_receipt",
             "created_at",
             "updated_at",
@@ -240,7 +409,17 @@ class TransactionSerializer(serializers.ModelSerializer):
 
         return value
 
+    def validate_account(self, value):
+        if value is None:
+            return None
+
+        request = self.context.get("request")
+        if request is not None and value.user_id != request.user.id:
+            raise serializers.ValidationError("Conta ou cartão inválido.")
+        return value
+
     def validate(self, attrs):
+        attrs.pop("installment_amount_mode", None)
         tax_alias = attrs.pop("tax_amount", None)
         if tax_alias is not None and attrs.get("tributo_total") is None:
             attrs["tributo_total"] = tax_alias
@@ -369,6 +548,21 @@ class TransactionSerializer(serializers.ModelSerializer):
             "type": category.type,
         }
 
+    def get_account_detail(self, obj):
+        account = getattr(obj, "account", None)
+        if account is None:
+            return None
+        return {
+            "id": account.id,
+            "name": account.name,
+            "type": account.type,
+            "institution": account.institution,
+            "color": account.color,
+            "icon": account.icon,
+            "closing_day": account.closing_day,
+            "due_day": account.due_day,
+        }
+
     def get_has_receipt(self, obj):
         annotated = getattr(obj, "_has_receipt", None)
         if annotated is not None:
@@ -403,6 +597,8 @@ class ImportReceiptSerializer(NfceExtractSerializer):
     auto_save = serializers.BooleanField(required=False, default=True)
     force_save = serializers.BooleanField(required=False, default=False)
     receipt_hash = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
+    account = serializers.IntegerField(required=False, allow_null=True)
+    installment_count = serializers.IntegerField(min_value=1, max_value=48, required=False, allow_null=True)
 
 
 class VoiceParseSerializer(serializers.Serializer):
