@@ -23,6 +23,7 @@ from gamification.services import (
 from .models import Transaction
 from .nfce_service import (
     NfceExtractionError,
+    NfceRateLimitError,
     compute_receipt_hash,
     extract_nfce_from_url,
     extract_nfce_with_ai,
@@ -349,6 +350,16 @@ class NfceExtractAPIView(APIView):
 
         try:
             extracted = _extract_receipt_payload(request, serializer.validated_data)
+        except NfceRateLimitError as exc:
+            headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+            payload = {"detail": str(exc), "code": "rate_limit_exceeded"}
+            if exc.retry_after:
+                payload["retry_after"] = exc.retry_after
+            return Response(
+                payload,
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+                headers=headers,
+            )
         except NfceExtractionError as exc:
             return Response(
                 {"detail": str(exc)},
@@ -461,6 +472,16 @@ class ImportReceiptAPIView(APIView):
 
         try:
             extracted = _extract_receipt_payload_from_prepared(prepared)
+        except NfceRateLimitError as exc:
+            headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+            payload = {"detail": str(exc), "code": "rate_limit_exceeded"}
+            if exc.retry_after:
+                payload["retry_after"] = exc.retry_after
+            return Response(
+                payload,
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+                headers=headers,
+            )
         except NfceExtractionError as exc:
             return Response(
                 {"detail": str(exc)},

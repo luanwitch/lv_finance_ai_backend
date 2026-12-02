@@ -175,6 +175,14 @@ class NfceExtractionError(Exception):
     """Erro controlado ao consultar ou extrair dados de uma NFC-e."""
 
 
+class NfceRateLimitError(NfceExtractionError):
+    """Indica HTTP 429 / Rate limit atingido no provedor de IA."""
+
+    def __init__(self, message: str, retry_after: int | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 def parse_br_decimal(raw: Any) -> Decimal:
     """Converte número em formato brasileiro ('1.234,56') ou internacional ('1234.56') para Decimal."""
     if raw is None:
@@ -1287,6 +1295,7 @@ def extract_nfce_with_ai(
         )
 
     provider_errors: list[str] = []
+    rate_limit_error: NfceRateLimitError | None = None
     for provider in providers:
         try:
             if provider == "gemini":
@@ -1337,6 +1346,11 @@ def extract_nfce_with_ai(
                 )
             if raw_json_str:
                 break
+        except NfceRateLimitError as exc:
+            if rate_limit_error is None:
+                rate_limit_error = exc
+            provider_errors.append(str(exc))
+            raw_json_str = None
         except NfceExtractionError as exc:
             provider_errors.append(str(exc))
             raw_json_str = None
@@ -1347,6 +1361,8 @@ def extract_nfce_with_ai(
     if not raw_json_str:
         if text:
             return parse_nfce_text(text)
+        if rate_limit_error is not None:
+            raise rate_limit_error
         raise NfceExtractionError(provider_errors[0] if provider_errors else "Falha ao chamar provedor de IA.")
 
     try:
@@ -1459,6 +1475,26 @@ def _call_openai_compatible_with_fallback(
     raise NfceExtractionError("Nenhum modelo compatível disponível para o provedor de IA.")
 
 
+def _parse_retry_after_seconds(resp: requests.Response, detail: str = "") -> int | None:
+    headers = getattr(resp, "headers", None) or {}
+    raw_header = headers.get("Retry-After") or headers.get("retry-after")
+    if raw_header is not None:
+        try:
+            sec = int(float(str(raw_header).strip()))
+            if sec > 0:
+                return min(sec, 60)
+        except (TypeError, ValueError):
+            pass
+    m = re.search(r"try again in\s+([\d.]+)\s*s", detail or "", re.IGNORECASE)
+    if m:
+        try:
+            sec = max(1, int(float(m.group(1)) + 0.99))
+            return min(sec, 60)
+        except ValueError:
+            pass
+    return None
+
+
 def _call_openai_compatible(
     *,
     base_url: str,
@@ -1492,6 +1528,9 @@ def _call_openai_compatible(
         detail = _extract_provider_error_detail(resp)
         suffix = f": {detail}" if detail else ""
         msg = f"Provedor de IA retornou erro ({resp.status_code}){suffix}."
+        if resp.status_code == 429 or "rate limit" in (detail or "").lower():
+            retry_after = _parse_retry_after_seconds(resp, detail)
+            raise NfceRateLimitError(msg, retry_after=retry_after)
         if _is_model_unavailable_error(resp.status_code, detail):
             raise _ModelUnavailableError(msg)
         raise NfceExtractionError(msg)
@@ -1536,6 +1575,9 @@ def _call_gemini_vision(
         )
     if resp.status_code >= 400:
         detail = _extract_provider_error_detail(resp)
+        if resp.status_code == 429:
+            retry_after = _parse_retry_after_seconds(resp, detail)
+            raise NfceRateLimitError(format_gemini_http_error(resp.status_code, detail), retry_after=retry_after)
         raise NfceExtractionError(format_gemini_http_error(resp.status_code, detail))
     data = resp.json()
     try:

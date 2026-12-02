@@ -1530,6 +1530,84 @@ class NfceApiTests(TestCase):
         _, iso2 = parse_nfce_datetime("02/12")
         self.assertEqual(iso2, f"{year}-12-02")
 
+    @override_settings(
+        AI_PROVIDER="groq",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="sk-or-v1-test-key",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_groq_429_rate_limit_falls_back_immediately_to_openrouter(self, mock_post):
+        groq_429 = MagicMock()
+        groq_429.status_code = 429
+        groq_429.headers = {"Retry-After": "6"}
+        groq_429.json.return_value = {
+            "error": {"message": "Rate limit reached for model meta-llama/llama-4-maverick-17b-128e-instruct. Please try again in 5.8s."}
+        }
+
+        openrouter_ok = MagicMock()
+        openrouter_ok.status_code = 200
+        openrouter_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"type":"expense","emitente_nome":"MERCADO OPENROUTER 429 FALLBACK","valor_total":48.00,"data_emissao":"2026-12-02","confidence":"high"}'
+                    }
+                }
+            ]
+        }
+        mock_post.side_effect = [groq_429, openrouter_ok]
+
+        res = self.client.post(
+            self.import_receipt_url,
+            {
+                "image": SimpleUploadedFile("p.png", b"\x89PNG\r\n\x1a\n" + b"groq-429-fallback", content_type="image/png"),
+                "auto_save": "true",
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res.data["saved"])
+        self.assertEqual(res.data["transaction"]["title"], "MERCADO OPENROUTER 429 FALLBACK")
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertIn("api.groq.com/openai/v1/chat/completions", mock_post.call_args_list[0].args[0])
+        self.assertIn("openrouter.ai/api/v1/chat/completions", mock_post.call_args_list[1].args[0])
+
+    @override_settings(
+        AI_PROVIDER="groq",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_all_providers_429_returns_http_429_with_retry_after(self, mock_post):
+        groq_429 = MagicMock()
+        groq_429.status_code = 429
+        groq_429.headers = {"Retry-After": "4"}
+        groq_429.json.return_value = {
+            "error": {"message": "Rate limit reached for model. Please try again in 4.0s."}
+        }
+        mock_post.return_value = groq_429
+
+        res = self.client.post(
+            self.import_receipt_url,
+            {
+                "image": SimpleUploadedFile("p.png", b"\x89PNG\r\n\x1a\n" + b"all-429", content_type="image/png"),
+                "auto_save": "true",
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertEqual(res["Retry-After"], "4")
+        self.assertEqual(res.data["code"], "rate_limit_exceeded")
+        self.assertEqual(res.data["retry_after"], 4)
+
 
 
 
