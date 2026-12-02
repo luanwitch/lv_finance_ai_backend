@@ -59,6 +59,8 @@ def _strip_receipt_description_merchant(description: str | None) -> str:
         normalized = normalized[len("nfc-e · "):].strip()
     elif normalized.startswith("nfc-e "):
         normalized = normalized[len("nfc-e "):].strip()
+    elif normalized.startswith("comprovante · "):
+        normalized = normalized[len("comprovante · "):].strip()
     if normalized.endswith(")") and " (" in normalized:
         normalized = normalized.rsplit(" (", 1)[0].strip()
     return normalized
@@ -114,6 +116,11 @@ def _find_existing_receipt_duplicate(
         valor_dec = Decimal("0.00")
 
     if emitente and tx_date and valor_dec > Decimal("0.00"):
+        tx_type = (
+            extracted.get("type")
+            if extracted.get("type") in {Transaction.TYPE_EXPENSE, Transaction.TYPE_INCOME}
+            else Transaction.TYPE_EXPENSE
+        )
         receipt_origin_q = (
             Q(receipt_hash__isnull=False)
             | ~Q(emitente_nome="")
@@ -121,11 +128,12 @@ def _find_existing_receipt_duplicate(
             | Q(pix_e2e_id__isnull=False)
             | ~Q(nfce_url="")
             | Q(description__istartswith="NFC-e")
+            | Q(description__istartswith="Comprovante")
         )
         candidates = (
             Transaction.objects.filter(
                 user=user,
-                type=Transaction.TYPE_EXPENSE,
+                type=tx_type,
                 date=tx_date,
                 amount=valor_dec,
             )
@@ -368,13 +376,16 @@ class NfceImportAPIView(APIView):
 
     def post(self, request):
         payload = dict(request.data)
-        payload.setdefault("type", Transaction.TYPE_EXPENSE)
+        raw_type = str(payload.get("type") or "").strip().lower()
+        if raw_type not in {Transaction.TYPE_EXPENSE, Transaction.TYPE_INCOME}:
+            payload["type"] = Transaction.TYPE_EXPENSE
         if not payload.get("title") and payload.get("emitente_nome"):
             payload["title"] = str(payload["emitente_nome"])[:150]
         if not payload.get("description") and payload.get("emitente_nome"):
             pag = payload.get("forma_pagamento")
+            prefix = "Comprovante" if payload["type"] == Transaction.TYPE_INCOME else "NFC-e"
             payload["description"] = (
-                f"NFC-e · {payload['emitente_nome']}"
+                f"{prefix} · {payload['emitente_nome']}"
                 + (f" ({pag})" if pag else "")
             )
 
@@ -522,6 +533,12 @@ class ImportReceiptAPIView(APIView):
 
         emitente = extracted.get("emitente_nome") or "Compra NFC-e"
         pag = extracted.get("forma_pagamento")
+        tx_type = (
+            extracted.get("type")
+            if extracted.get("type") in {Transaction.TYPE_EXPENSE, Transaction.TYPE_INCOME}
+            else Transaction.TYPE_EXPENSE
+        )
+        desc_prefix = "Comprovante" if tx_type == Transaction.TYPE_INCOME else "NFC-e"
         tx_payload = {
             "title": emitente[:150],
             "amount": extracted["valor_total"],
@@ -541,8 +558,8 @@ class ImportReceiptAPIView(APIView):
             "itens": extracted.get("itens") or [],
             "nfce_url": extracted.get("nfce_url", ""),
             "category": extracted.get("category") or "outros",
-            "type": Transaction.TYPE_EXPENSE,
-            "description": f"NFC-e · {emitente}" + (f" ({pag})" if pag else ""),
+            "type": tx_type,
+            "description": f"{desc_prefix} · {emitente}" + (f" ({pag})" if pag else ""),
         }
 
         tx_serializer = TransactionSerializer(

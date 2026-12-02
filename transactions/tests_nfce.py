@@ -1362,6 +1362,91 @@ class NfceApiTests(TestCase):
         self.assertEqual(summary_res.status_code, status.HTTP_200_OK)
         self.assertEqual(summary_res.data["balance"], Decimal("160.00"))
 
+    @override_settings(
+        AI_PROVIDER="groq",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_pix_recebido_receipt_saves_as_income_and_credits_summary(self, mock_post):
+        groq_ok = MagicMock()
+        groq_ok.status_code = 200
+        groq_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"type":"income","emitente_nome":"CLIENTE ABC","emitente_cnpj":null,'
+                            '"valor_total":350.00,"tributo_federal":0,"tributo_total":0,'
+                            '"data_emissao":"2026-12-01","forma_pagamento":"Pix recebido","confidence":"high"}'
+                        )
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = groq_ok
+
+        res = self.client.post(
+            self.import_receipt_url,
+            {
+                "image": SimpleUploadedFile("pix-in.png", b"\x89PNG\r\n\x1a\n" + b"pix-in-income", content_type="image/png"),
+                "auto_save": "true",
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res.data["saved"])
+        self.assertEqual(res.data["transaction"]["type"], Transaction.TYPE_INCOME)
+        self.assertEqual(res.data["transaction"]["amount"], "350.00")
+        self.assertTrue(res.data["transaction"]["description"].startswith("Comprovante · CLIENTE ABC"))
+
+        summary_res = self.client.get("/api/transactions/transactions/summary/")
+        self.assertEqual(summary_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(summary_res.data["income"], Decimal("350.00"))
+        self.assertEqual(summary_res.data["expense"], Decimal("0.00"))
+        self.assertEqual(summary_res.data["balance"], Decimal("350.00"))
+
+    @override_settings(
+        AI_PROVIDER="groq",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_pix_recebido_inferred_from_text_without_explicit_type(self, mock_post):
+        groq_ok = MagicMock()
+        groq_ok.status_code = 200
+        groq_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"emitente_nome":"FULANO TRANSFERÊNCIA RECEBIDA","emitente_cnpj":null,'
+                            '"valor_total":180.00,"data_emissao":"2026-12-01","forma_pagamento":"Pix recebido","confidence":"high"}'
+                        )
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = groq_ok
+
+        res = self.client.post(
+            self.import_receipt_url,
+            {
+                "image": SimpleUploadedFile("pix-in-2.png", b"\x89PNG\r\n\x1a\n" + b"pix-in-inferred", content_type="image/png"),
+                "auto_save": "true",
+            },
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data["transaction"]["type"], Transaction.TYPE_INCOME)
+
 
 
 

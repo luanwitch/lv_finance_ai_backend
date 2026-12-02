@@ -321,6 +321,42 @@ def parse_nfce_datetime(raw: str | None) -> tuple[datetime | None, str]:
     return None, timezone.localdate().isoformat()
 
 
+def infer_receipt_transaction_type(raw_type: Any = None, *texts: str) -> str:
+    """Identifica se o comprovante representa entrada (income) ou despesa (expense)."""
+    normalized = str(raw_type or "").strip().lower()
+    if normalized in {"income", "receita", "entrada", "credit", "credito", "crédito"}:
+        return "income"
+    if normalized in {"expense", "despesa", "saida", "saída", "debit", "debito", "débito"}:
+        return "expense"
+
+    haystack = " ".join(str(t or "") for t in texts).lower()
+    income_markers = (
+        "pix recebido",
+        "você recebeu",
+        "voce recebeu",
+        "transferência recebida",
+        "transferencia recebida",
+        "pagamento recebido",
+        "ted recebida",
+        "doc recebido",
+        "crédito em conta",
+        "credito em conta",
+        "estorno recebido",
+    )
+    expense_markers = (
+        "pix enviado",
+        "transferência enviada",
+        "transferencia enviada",
+        "pagamento efetuado",
+        "compra aprovada",
+        "nfc-e",
+        "cupom fiscal",
+    )
+    if any(m in haystack for m in income_markers) and not any(m in haystack for m in expense_markers):
+        return "income"
+    return "expense"
+
+
 def infer_category_from_nfce(emitente_nome: str = "", itens: list[dict[str, Any]] | None = None) -> str:
     parts = [emitente_nome or ""]
     for item in itens or []:
@@ -775,8 +811,10 @@ def parse_nfce_text(raw_text: str) -> dict[str, Any]:
             break
 
     category = infer_category_from_nfce(emitente_nome, [])
+    tx_type = infer_receipt_transaction_type(None, text)
     return _finalize_nfce_payload(
         {
+            "type": tx_type,
             "valor_total": valor_total,
             "tributo_federal": fed,
             "tributo_estadual": est,
@@ -1144,6 +1182,7 @@ def extract_nfce_with_ai(
         "Extraia os dados financeiros/fiscais deste cupom fiscal, NFC-e ou print de comprovante (PIX, cartão, transferência ou loja) brasileiro e responda "
         "EXCLUSIVAMENTE com um JSON válido (sem markdown), com as chaves:\n"
         "{\n"
+        '  "type": "expense" | "income",\n'
         '  "valor_total": number,\n'
         '  "tributo_federal": number,\n'
         '  "tributo_estadual": number,\n'
@@ -1161,7 +1200,8 @@ def extract_nfce_with_ai(
         '  "itens": [{"descricao": string, "quantidade": number, "valor_unitario": number, "valor_total": number}]\n'
         "}\n"
         "Regras:\n"
-        "- Para prints de PIX, transferência ou comprovante bancário sem tributos, use tributo_federal/estadual/municipal/total = 0 e informe em emitente_nome o recebedor/estabelecimento.\n"
+        "- Para prints de PIX, transferência ou comprovante bancário sem tributos, use tributo_federal/estadual/municipal/total = 0 e informe em emitente_nome o recebedor/estabelecimento (ou remetente se for PIX recebido).\n"
+        "- Use type=\"income\" apenas quando o comprovante mostrar claramente entrada/recebimento para o titular (ex.: \"Pix recebido\", \"Você recebeu\", \"Transferência recebida\", \"Crédito em conta\"). Para compras, cupons NFC-e ou pagamentos/PIX enviado, use type=\"expense\".\n"
         "- Se o cupom trouxer apenas o total aproximado de tributos (Lei 12.741/IBPT) sem detalhar Federal/Estadual/Municipal, preencha os três com 0 e coloque o valor em tributo_total.\n"
         "- Se trouxer Federal, Estadual e Municipal, informe cada um e some em tributo_total.\n"
         "- tributo_total NUNCA pode ser maior que valor_total nem confundido com nº da nota, protocolo, CEP ou código IBPT.\n"
@@ -1258,7 +1298,12 @@ def extract_nfce_with_ai(
             return parse_nfce_text(text)
         raise NfceExtractionError(f"Resposta da IA não retornou JSON válido: {exc}") from exc
 
-    return normalize_ai_nfce_dict(parsed, nfce_url=nfce_url, source="ai_vision" if image_bytes else "ai_text")
+    return normalize_ai_nfce_dict(
+        parsed,
+        nfce_url=nfce_url,
+        source="ai_vision" if image_bytes else "ai_text",
+        source_text=text,
+    )
 
 
 def _discover_groq_vision_models(api_key: str, already_tried: set[str]) -> list[str]:
@@ -1444,9 +1489,17 @@ def normalize_ai_nfce_dict(
     *,
     nfce_url: str = "",
     source: str = "ai",
+    source_text: str = "",
 ) -> dict[str, Any]:
     """Normaliza o dicionário retornado pela IA/OCR para o contrato canônico do backend."""
     valor_total = abs(parse_br_decimal(raw.get("valor_total")))
+    tx_type = infer_receipt_transaction_type(
+        raw.get("type"),
+        source_text,
+        str(raw.get("emitente_nome") or ""),
+        str(raw.get("forma_pagamento") or ""),
+        str(raw.get("confidence_reason") or ""),
+    )
     fed = parse_br_decimal(raw.get("tributo_federal"))
     est = parse_br_decimal(raw.get("tributo_estadual"))
     mun = parse_br_decimal(raw.get("tributo_municipal"))
@@ -1485,9 +1538,9 @@ def normalize_ai_nfce_dict(
             }
         )
 
-    cat = str(raw.get("categoria") or "").strip().lower()
-    if cat not in CATEGORY_SLUGS or cat == "salario":
-        cat = infer_category_from_nfce(emitente_nome, itens)
+    cat = str(raw.get("categoria") or raw.get("category") or "").strip().lower()
+    if cat not in CATEGORY_SLUGS or (tx_type == "expense" and cat == "salario"):
+        cat = "outros" if tx_type == "income" else infer_category_from_nfce(emitente_nome, itens)
 
     raw_conf = str(raw.get("confidence") or "").strip().lower()
     confidence_reason = str(raw.get("confidence_reason") or "").strip()[:200]
@@ -1500,6 +1553,7 @@ def normalize_ai_nfce_dict(
 
     return _finalize_nfce_payload(
         {
+            "type": tx_type,
             "valor_total": valor_total,
             "tributo_federal": fed,
             "tributo_estadual": est,
@@ -1544,6 +1598,7 @@ def _finalize_nfce_payload(payload: dict[str, Any]) -> dict[str, Any]:
         confidence = "low"
 
     return {
+        "type": payload.get("type") if payload.get("type") in {"expense", "income"} else "expense",
         "valor_total": f"{valor_total:.2f}",
         "tributo_federal": f"{fed:.2f}",
         "tributo_estadual": f"{est:.2f}",

@@ -31,6 +31,13 @@ class TransactionSerializer(serializers.ModelSerializer):
     category_detail = serializers.SerializerMethodField()
     amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
     title = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    tax_amount = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        required=False,
+        allow_null=True,
+        write_only=True,
+    )
     data_emissao = FlexibleDateTimeField(required=False, allow_null=True)
     emitente_cnpj = serializers.CharField(
         max_length=20,
@@ -98,6 +105,7 @@ class TransactionSerializer(serializers.ModelSerializer):
             "nfce_url",
             "receipt_hash",
             "pix_e2e_id",
+            "tax_amount",
             "created_at",
             "updated_at",
         )
@@ -230,6 +238,9 @@ class TransactionSerializer(serializers.ModelSerializer):
         return value
 
     def validate(self, attrs):
+        tax_alias = attrs.pop("tax_amount", None)
+        if tax_alias is not None and attrs.get("tributo_total") is None:
+            attrs["tributo_total"] = tax_alias
         attrs = super().validate(attrs)
 
         amount = attrs.get("amount")
