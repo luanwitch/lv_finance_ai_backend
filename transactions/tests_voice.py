@@ -148,3 +148,48 @@ class VoiceAndAgentToolsTests(TestCase):
         created_goal = Goal.objects.get(id=goal_res["result"]["goal_id"])
         self.assertEqual(created_goal.title, "Reserva Emergência")
         self.assertEqual(created_goal.deadline, date(2027, 12, 31))
+
+    @override_settings(
+        GEMINI_API_KEY="AIzaRestrictedProjectKey",
+        GROQ_API_KEY="gsk_voice_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+    )
+    @patch("transactions.voice_service.requests.post")
+    def test_parse_voice_falls_back_from_gemini_403_to_groq_whisper(self, mock_post):
+        gemini_403 = MagicMock()
+        gemini_403.status_code = 403
+        gemini_403.json.return_value = {
+            "error": {"message": "The Gemini API free tier is not available for this project."}
+        }
+
+        groq_whisper_ok = MagicMock()
+        groq_whisper_ok.status_code = 200
+        groq_whisper_ok.json.return_value = {"text": "Gastei 35 reais no cafe no Pix"}
+
+        groq_chat_ok = MagicMock()
+        groq_chat_ok.status_code = 200
+        groq_chat_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"type":"expense","amount":35.00,"description":"Café da tarde",'
+                            '"category":"alimentacao","date":"2026-12-01","payment_method":"Pix",'
+                            '"transcript":"Gastei 35 reais no cafe no Pix","confidence":"high"}'
+                        )
+                    }
+                }
+            ]
+        }
+
+        mock_post.side_effect = [gemini_403, groq_whisper_ok, groq_chat_ok]
+
+        audio_file = SimpleUploadedFile("v.webm", b"webm-audio-bytes", content_type="audio/webm")
+        res = self.client.post(self.voice_url, {"audio": audio_file}, format="multipart")
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["amount"], "35.00")
+        self.assertEqual(res.data["payment_method"], "Pix")
+        self.assertIn("api.groq.com/openai/v1/audio/transcriptions", mock_post.call_args_list[1].args[0])
+

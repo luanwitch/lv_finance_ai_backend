@@ -16,6 +16,7 @@ from .nfce_service import (
     _get_ai_keys,
     _resolve_vision_model,
     _strip_json_fences,
+    format_gemini_http_error,
     parse_br_decimal,
     parse_nfce_datetime,
 )
@@ -183,8 +184,7 @@ def _call_gemini_voice(
     )
     if resp.status_code >= 400:
         detail = _extract_provider_error_detail(resp)
-        suffix = f": {detail}" if detail else ""
-        raise VoiceExtractionError(f"Gemini retornou erro ({resp.status_code}){suffix}.")
+        raise VoiceExtractionError(format_gemini_http_error(resp.status_code, detail))
 
     data = resp.json()
     try:
@@ -193,9 +193,25 @@ def _call_gemini_voice(
         raise VoiceExtractionError("Gemini retornou resposta vazia ao interpretar áudio.") from exc
 
 
-def _call_openai_voice_text_fallback(api_key: str, prompt: str, audio_bytes: bytes | None, mime_type: str) -> str:
+def _call_openai_compatible_voice_fallback(
+    *,
+    api_key: str,
+    prompt: str,
+    audio_bytes: bytes | None,
+    mime_type: str,
+    base_url: str,
+    whisper_url: str | None,
+    whisper_model: str,
+    chat_model: str,
+    provider_label: str,
+    extra_headers: dict[str, str] | None = None,
+) -> str:
     transcript_text = ""
     if audio_bytes:
+        if not whisper_url:
+            raise VoiceExtractionError(
+                f"{provider_label} não suporta transcrição direta de áudio nesta rota."
+            )
         ext = "webm"
         if "mp4" in mime_type or "m4a" in mime_type:
             ext = "m4a"
@@ -204,31 +220,33 @@ def _call_openai_voice_text_fallback(api_key: str, prompt: str, audio_bytes: byt
         elif "wav" in mime_type:
             ext = "wav"
         whisper_resp = requests.post(
-            "https://api.openai.com/v1/audio/transcriptions",
+            whisper_url,
             headers={"Authorization": f"Bearer {api_key}"},
             files={"file": (f"voice.{ext}", audio_bytes, mime_type or "audio/webm")},
-            data={"model": "whisper-1", "language": "pt"},
+            data={"model": whisper_model, "language": "pt"},
             timeout=35,
         )
         if whisper_resp.status_code >= 400:
             detail = _extract_provider_error_detail(whisper_resp)
             suffix = f": {detail}" if detail else ""
             raise VoiceExtractionError(
-                f"OpenAI Whisper retornou erro ({whisper_resp.status_code}){suffix}."
+                f"{provider_label} Whisper retornou erro ({whisper_resp.status_code}){suffix}."
             )
         transcript_text = (whisper_resp.json() or {}).get("text", "").strip()
         if not transcript_text:
             raise VoiceExtractionError("Não foi possível transcrever fala compreensível no áudio.")
 
     final_prompt = f"{prompt}\n\nTranscrição:\n{transcript_text}" if transcript_text else prompt
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        **(extra_headers or {}),
+    }
     chat_resp = requests.post(
-        "https://api.openai.com/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
+        base_url,
+        headers=headers,
         json={
-            "model": _resolve_vision_model("openai"),
+            "model": chat_model,
             "messages": [{"role": "user", "content": final_prompt}],
             "temperature": 0,
             "response_format": {"type": "json_object"},
@@ -238,7 +256,9 @@ def _call_openai_voice_text_fallback(api_key: str, prompt: str, audio_bytes: byt
     if chat_resp.status_code >= 400:
         detail = _extract_provider_error_detail(chat_resp)
         suffix = f": {detail}" if detail else ""
-        raise VoiceExtractionError(f"OpenAI retornou erro ({chat_resp.status_code}){suffix}.")
+        raise VoiceExtractionError(
+            f"{provider_label} retornou erro ({chat_resp.status_code}){suffix}."
+        )
     return chat_resp.json()["choices"][0]["message"]["content"]
 
 
@@ -258,9 +278,9 @@ def extract_transaction_from_voice(
         raise VoiceExtractionError("Envie um áudio gravado ou um texto para interpretação.")
 
     keys = _get_ai_keys()
-    if not (keys.get("gemini") or keys.get("openai")):
+    if not (keys.get("gemini") or keys.get("groq") or keys.get("openrouter") or keys.get("openai")):
         raise VoiceExtractionError(
-            "Provedor de IA para voz não configurado (defina GEMINI_API_KEY ou OPENAI_API_KEY)."
+            "Provedor de IA para voz não configurado (defina GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY ou OPENAI_API_KEY)."
         )
 
     today_iso = timezone.localdate().isoformat()
@@ -274,13 +294,61 @@ def extract_transaction_from_voice(
             raw_response = _call_gemini_voice(keys["gemini"], prompt, audio_bytes, mime_type)
         except VoiceExtractionError as exc:
             last_error = exc
-        except requests.RequestException as exc:
+        except requests.RequestException:
             last_error = VoiceExtractionError("Falha de rede ao consultar o Gemini.")
+
+    if not raw_response and keys.get("groq"):
+        try:
+            raw_response = _call_openai_compatible_voice_fallback(
+                api_key=keys["groq"],
+                prompt=prompt,
+                audio_bytes=audio_bytes,
+                mime_type=mime_type,
+                base_url="https://api.groq.com/openai/v1/chat/completions",
+                whisper_url="https://api.groq.com/openai/v1/audio/transcriptions",
+                whisper_model="whisper-large-v3-turbo",
+                chat_model="llama-3.3-70b-versatile",
+                provider_label="Groq",
+            )
+        except VoiceExtractionError as exc:
+            last_error = exc
+        except requests.RequestException:
+            last_error = VoiceExtractionError("Falha de rede ao consultar Groq.")
+
+    if not raw_response and keys.get("openrouter") and not audio_bytes:
+        try:
+            raw_response = _call_openai_compatible_voice_fallback(
+                api_key=keys["openrouter"],
+                prompt=prompt,
+                audio_bytes=None,
+                mime_type=mime_type,
+                base_url="https://openrouter.ai/api/v1/chat/completions",
+                whisper_url=None,
+                whisper_model="",
+                chat_model=_resolve_vision_model("openrouter"),
+                provider_label="OpenRouter",
+                extra_headers={
+                    "HTTP-Referer": "https://lv-finance-ia.vercel.app",
+                    "X-Title": "LV Finance IA",
+                },
+            )
+        except VoiceExtractionError as exc:
+            last_error = exc
+        except requests.RequestException:
+            last_error = VoiceExtractionError("Falha de rede ao consultar OpenRouter.")
 
     if not raw_response and keys.get("openai"):
         try:
-            raw_response = _call_openai_voice_text_fallback(
-                keys["openai"], prompt, audio_bytes, mime_type
+            raw_response = _call_openai_compatible_voice_fallback(
+                api_key=keys["openai"],
+                prompt=prompt,
+                audio_bytes=audio_bytes,
+                mime_type=mime_type,
+                base_url="https://api.openai.com/v1/chat/completions",
+                whisper_url="https://api.openai.com/v1/audio/transcriptions",
+                whisper_model="whisper-1",
+                chat_model=_resolve_vision_model("openai"),
+                provider_label="OpenAI",
             )
         except VoiceExtractionError as exc:
             last_error = exc

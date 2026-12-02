@@ -355,6 +355,8 @@ GEMINI_API_KEY = (
     or ""
 ).strip()
 OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY", "") or "").strip()
+GROQ_API_KEY = (os.getenv("GROQ_API_KEY", "") or "").strip()
+OPENROUTER_API_KEY = (os.getenv("OPENROUTER_API_KEY", "") or "").strip()
 LOVABLE_API_KEY = (os.getenv("LOVABLE_API_KEY", "") or "").strip()
 
 # ---------------------------------------------------------------------------

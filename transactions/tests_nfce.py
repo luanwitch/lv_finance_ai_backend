@@ -855,6 +855,8 @@ class NfceApiTests(TestCase):
                 "GOOGLE_API_KEY": "",
                 "GOOGLE_GEMINI_API_KEY": "",
                 "GEMINI_KEY": "",
+                "GROQ_API_KEY": "",
+                "OPENROUTER_API_KEY": "",
                 "OPENAI_API_KEY": "",
                 "LOVABLE_API_KEY": "",
             },
@@ -864,8 +866,82 @@ class NfceApiTests(TestCase):
             self.assertEqual(res_empty.status_code, status.HTTP_200_OK)
             data_empty = res_empty.json()
             self.assertFalse(data_empty["gemini_configured"])
+            self.assertFalse(data_empty["groq_configured"])
+            self.assertFalse(data_empty["openrouter_configured"])
             self.assertFalse(data_empty["multimodal_provider_configured"])
             self.assertIsNone(data_empty["active_ai_provider"])
+
+    @override_settings(
+        AI_PROVIDER="gemini",
+        GEMINI_API_KEY="AIzaRestrictedProjectKey",
+        GROQ_API_KEY="",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_gemini_403_free_tier_error_returns_actionable_diagnostic(self, mock_post):
+        err_resp = MagicMock()
+        err_resp.status_code = 403
+        err_resp.json.return_value = {
+            "error": {
+                "message": "The Gemini API free tier is not available for this project. To use the Gemini API, please set up billing to upgrade to the paid tier at https://aistudio.google.com."
+            }
+        }
+        mock_post.return_value = err_resp
+
+        png_magic = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image": SimpleUploadedFile("p.png", png_magic, content_type="image/png")},
+            format="multipart",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
+        self.assertIn("aistudio.google.com/apikey", res.data["detail"])
+        self.assertIn("GROQ_API_KEY", res.data["detail"])
+
+    @override_settings(
+        AI_PROVIDER="ollama",
+        GEMINI_API_KEY="AIzaRestrictedProjectKey",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_extract_receipt_falls_back_from_gemini_403_to_groq_vision(self, mock_post):
+        gemini_403 = MagicMock()
+        gemini_403.status_code = 403
+        gemini_403.json.return_value = {
+            "error": {"message": "The Gemini API free tier is not available for this project."}
+        }
+
+        groq_ok = MagicMock()
+        groq_ok.status_code = 200
+        groq_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"emitente_nome":"MERCADO GROQ","valor_total":54.90,"data_emissao":"2026-12-01","confidence":"high"}'
+                    }
+                }
+            ]
+        }
+        mock_post.side_effect = [gemini_403, groq_ok]
+
+        png_magic = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image": SimpleUploadedFile("p.png", png_magic, content_type="image/png"), "auto_save": "true"},
+            format="multipart",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res.data["saved"])
+        self.assertEqual(res.data["transaction"]["title"], "MERCADO GROQ")
+        self.assertIn("api.groq.com/openai/v1/chat/completions", mock_post.call_args_list[1].args[0])
+
 
 
 

@@ -35,6 +35,10 @@ class GeminiProvider(BaseProvider):
             },
             timeout=30,
         )
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            from transactions.nfce_service import _extract_provider_error_detail, format_gemini_http_error
+
+            detail = _extract_provider_error_detail(resp)
+            raise RuntimeError(format_gemini_http_error(resp.status_code, detail))
         data = resp.json()
         return data["candidates"][0]["content"]["parts"][0]["text"]

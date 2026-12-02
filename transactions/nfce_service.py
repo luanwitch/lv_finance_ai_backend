@@ -843,11 +843,19 @@ def _get_ai_keys() -> dict[str, str]:
     openai = (
         getattr(settings, "OPENAI_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")
     ).strip()
+    groq = (
+        getattr(settings, "GROQ_API_KEY", "") or os.getenv("GROQ_API_KEY", "")
+    ).strip()
+    openrouter = (
+        getattr(settings, "OPENROUTER_API_KEY", "") or os.getenv("OPENROUTER_API_KEY", "")
+    ).strip()
     lovable = (
         getattr(settings, "LOVABLE_API_KEY", "") or os.getenv("LOVABLE_API_KEY", "")
     ).strip()
     return {
         "gemini": gemini,
+        "groq": groq,
+        "openrouter": openrouter,
         "openai": openai,
         "lovable": lovable,
     }
@@ -868,7 +876,7 @@ def _resolve_provider_order() -> list[str]:
         or ""
     ).strip().lower()
 
-    default_order = ["gemini", "openai", "lovable"]
+    default_order = ["gemini", "groq", "openrouter", "openai", "lovable"]
     if preferred in default_order:
         ordered = [preferred] + [p for p in default_order if p != preferred]
     else:
@@ -883,6 +891,8 @@ def get_ai_diagnostics() -> dict[str, Any]:
     primary = providers[0] if providers else None
     return {
         "gemini_configured": bool(keys["gemini"]),
+        "groq_configured": bool(keys["groq"]),
+        "openrouter_configured": bool(keys["openrouter"]),
         "openai_configured": bool(keys["openai"]),
         "lovable_configured": bool(keys["lovable"]),
         "multimodal_provider_configured": bool(providers),
@@ -916,6 +926,16 @@ def _resolve_vision_model(provider: str) -> str:
         return explicit_nfce_model
 
     lowered = configured.lower()
+    if provider == "groq":
+        if configured and any(x in lowered for x in ("llama-4", "scout", "maverick", "vision")):
+            return configured
+        return "meta-llama/llama-4-scout-17b-16e-instruct"
+
+    if provider == "openrouter":
+        if configured and "/" in configured and not configured.startswith("openai/gpt-"):
+            return configured
+        return "google/gemma-3-27b-it:free"
+
     if provider == "openai":
         if configured and not any(x in lowered for x in ("gemini", "llama", "qwen", "mistral", "ollama")):
             return configured.split("/", 1)[-1] if configured.startswith("openai/") else configured
@@ -927,6 +947,21 @@ def _resolve_vision_model(provider: str) -> str:
         return "openai/gpt-5.5"
 
     return configured
+
+
+def format_gemini_http_error(status_code: int, detail: str) -> str:
+    lowered = (detail or "").lower()
+    if status_code == 403 and any(
+        token in lowered for token in ("free tier is not available", "billing", "paid tier")
+    ):
+        return (
+            "Gemini bloqueou este projeto (403 — free tier indisponível no projeto GCP vinculado). "
+            "Gere uma nova GEMINI_API_KEY em um projeto limpo no Google AI Studio "
+            "(aistudio.google.com/apikey) sem faturamento restrito/organização bloqueada, "
+            "ou configure GROQ_API_KEY / OPENROUTER_API_KEY como alternativa gratuita."
+        )
+    suffix = f": {detail}" if detail else ""
+    return f"Gemini retornou erro ({status_code}){suffix}."
 
 
 def _sniff_image_mime(image_bytes: bytes, declared_mime: str = "") -> str:
@@ -1046,7 +1081,7 @@ def extract_nfce_with_ai(
         if text:
             return parse_nfce_text(text)
         raise NfceExtractionError(
-            "Nenhum provedor multimodal de IA configurado no backend (GEMINI_API_KEY, OPENAI_API_KEY ou LOVABLE_API_KEY)."
+            "Nenhum provedor multimodal de IA configurado no backend (GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY ou LOVABLE_API_KEY)."
         )
 
     provider_errors: list[str] = []
@@ -1054,6 +1089,28 @@ def extract_nfce_with_ai(
         try:
             if provider == "gemini":
                 raw_json_str = _call_gemini_vision(keys["gemini"], prompt, image_bytes, mime_type)
+            elif provider == "groq":
+                raw_json_str = _call_openai_compatible(
+                    base_url="https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {keys['groq']}"},
+                    model=_resolve_vision_model("groq"),
+                    prompt=prompt,
+                    image_bytes=image_bytes,
+                    mime_type=mime_type,
+                )
+            elif provider == "openrouter":
+                raw_json_str = _call_openai_compatible(
+                    base_url="https://openrouter.ai/api/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {keys['openrouter']}",
+                        "HTTP-Referer": "https://lv-finance-ia.vercel.app",
+                        "X-Title": "LV Finance IA",
+                    },
+                    model=_resolve_vision_model("openrouter"),
+                    prompt=prompt,
+                    image_bytes=image_bytes,
+                    mime_type=mime_type,
+                )
             elif provider == "lovable":
                 raw_json_str = _call_openai_compatible(
                     base_url="https://ai.gateway.lovable.dev/v1/chat/completions",
@@ -1137,7 +1194,10 @@ def _call_openai_compatible(
         suffix = f": {detail}" if detail else ""
         raise NfceExtractionError(f"Provedor de IA retornou erro ({resp.status_code}){suffix}.")
     data = resp.json()
-    return data["choices"][0]["message"]["content"]
+    try:
+        return data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise NfceExtractionError("Provedor de IA retornou resposta vazia ou inválida.") from exc
 
 
 def _call_gemini_vision(
@@ -1174,8 +1234,7 @@ def _call_gemini_vision(
         )
     if resp.status_code >= 400:
         detail = _extract_provider_error_detail(resp)
-        suffix = f": {detail}" if detail else ""
-        raise NfceExtractionError(f"Gemini retornou erro ({resp.status_code}){suffix}.")
+        raise NfceExtractionError(format_gemini_http_error(resp.status_code, detail))
     data = resp.json()
     try:
         return data["candidates"][0]["content"]["parts"][0]["text"]
