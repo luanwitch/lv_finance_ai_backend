@@ -157,6 +157,20 @@ class Transaction(models.Model):
         blank=True,
         default="",
     )
+    receipt_hash = models.CharField(
+        max_length=64,
+        db_index=True,
+        null=True,
+        blank=True,
+        default=None,
+    )
+    pix_e2e_id = models.CharField(
+        max_length=64,
+        db_index=True,
+        null=True,
+        blank=True,
+        default=None,
+    )
 
     created_at = models.DateTimeField(
         auto_now_add=True,
@@ -176,6 +190,8 @@ class Transaction(models.Model):
             models.Index(fields=["user", "date"]),
             models.Index(fields=["user", "type", "date"]),
             models.Index(fields=["user", "chave_acesso"]),
+            models.Index(fields=["user", "receipt_hash"]),
+            models.Index(fields=["user", "pix_e2e_id"]),
         ]
 
         constraints = [

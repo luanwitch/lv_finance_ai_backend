@@ -1,6 +1,8 @@
 from datetime import datetime
 import base64
 from decimal import Decimal
+import re
+import unicodedata
 
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Q, Sum
@@ -21,8 +23,10 @@ from gamification.services import (
 from .models import Transaction
 from .nfce_service import (
     NfceExtractionError,
+    compute_receipt_hash,
     extract_nfce_from_url,
     extract_nfce_with_ai,
+    extract_pix_e2e_id,
 )
 from .serializers import (
     ImportReceiptSerializer,
@@ -37,14 +41,68 @@ from .voice_service import (
 
 
 def _normalize_merchant_name(name: str | None) -> str:
-    return " ".join((name or "").strip().lower().split())
+    raw = unicodedata.normalize("NFKD", (name or "").strip())
+    ascii_folded = "".join(ch for ch in raw if not unicodedata.combining(ch))
+    return " ".join(ascii_folded.lower().split())
 
 
-def _find_existing_receipt_duplicate(user, extracted: dict) -> tuple[bool, str]:
-    """Detecta duplicidade por chave de acesso ou por mesmo valor + data + emitente."""
+def _normalize_receipt_hash(value: str | None) -> str | None:
+    cleaned = (value or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{64}", cleaned):
+        return cleaned
+    return None
+
+
+def _strip_receipt_description_merchant(description: str | None) -> str:
+    normalized = _normalize_merchant_name(description)
+    if normalized.startswith("nfc-e · "):
+        normalized = normalized[len("nfc-e · "):].strip()
+    elif normalized.startswith("nfc-e "):
+        normalized = normalized[len("nfc-e "):].strip()
+    if normalized.endswith(")") and " (" in normalized:
+        normalized = normalized.rsplit(" (", 1)[0].strip()
+    return normalized
+
+
+def _find_existing_by_receipt_hash(user, hashes: set[str]):
+    if not hashes:
+        return None
+    return (
+        Transaction.objects.filter(user=user, receipt_hash__in=hashes)
+        .select_related("category_fk")
+        .first()
+    )
+
+
+def _find_existing_receipt_duplicate(
+    user, extracted: dict
+) -> tuple[Transaction | None, str, str]:
+    """Camada 3: detecta duplicidade por chave NFC-e, ID E2E PIX ou valor + data + emitente."""
     chave = (extracted.get("chave_acesso") or "").strip()
-    if chave and Transaction.objects.filter(user=user, chave_acesso=chave).exists():
-        return True, "Esta NFC-e já foi importada anteriormente."
+    if chave:
+        existing_key = (
+            Transaction.objects.filter(user=user, chave_acesso=chave)
+            .select_related("category_fk")
+            .first()
+        )
+        if existing_key is not None:
+            return existing_key, "Esta NFC-e já foi importada anteriormente.", "semantic_key"
+
+    pix_e2e_id = extract_pix_e2e_id(
+        str(extracted.get("pix_e2e_id") or extracted.get("e2e_id") or "")
+    )
+    if pix_e2e_id:
+        existing_e2e = (
+            Transaction.objects.filter(user=user, pix_e2e_id=pix_e2e_id)
+            .select_related("category_fk")
+            .first()
+        )
+        if existing_e2e is not None:
+            return (
+                existing_e2e,
+                "Este comprovante PIX (ID E2E) já foi importado anteriormente.",
+                "semantic_e2e",
+            )
 
     emitente = _normalize_merchant_name(extracted.get("emitente_nome"))
     tx_date = (extracted.get("date") or "").strip()
@@ -56,46 +114,60 @@ def _find_existing_receipt_duplicate(user, extracted: dict) -> tuple[bool, str]:
         valor_dec = Decimal("0.00")
 
     if emitente and tx_date and valor_dec > Decimal("0.00"):
-        candidates = Transaction.objects.filter(
-            user=user,
-            type=Transaction.TYPE_EXPENSE,
-            date=tx_date,
-            amount=valor_dec,
-        ).only("id", "title", "emitente_nome", "description")
+        receipt_origin_q = (
+            Q(receipt_hash__isnull=False)
+            | ~Q(emitente_nome="")
+            | Q(chave_acesso__isnull=False)
+            | Q(pix_e2e_id__isnull=False)
+            | ~Q(nfce_url="")
+            | Q(description__istartswith="NFC-e")
+        )
+        candidates = (
+            Transaction.objects.filter(
+                user=user,
+                type=Transaction.TYPE_EXPENSE,
+                date=tx_date,
+                amount=valor_dec,
+            )
+            .filter(receipt_origin_q)
+            .select_related("category_fk")
+        )
         for existing in candidates:
             existing_emitente = _normalize_merchant_name(existing.emitente_nome)
             existing_title = _normalize_merchant_name(existing.title)
-            existing_desc = _normalize_merchant_name(existing.description)
+            existing_desc_raw = _normalize_merchant_name(existing.description)
+            existing_desc_clean = _strip_receipt_description_merchant(existing.description)
             if (
                 emitente == existing_emitente
                 or emitente == existing_title
-                or (len(emitente) >= 5 and emitente in existing_desc)
+                or emitente == existing_desc_clean
+                or (len(emitente) >= 4 and (
+                    emitente in existing_desc_raw
+                    or emitente in existing_emitente
+                    or emitente in existing_title
+                ))
             ):
                 return (
-                    True,
-                    "Lançamento semelhante já registrado (mesmo valor, data e emitente).",
+                    existing,
+                    "Lançamento semelhante já registrado (mesmo valor, data e estabelecimento).",
+                    "semantic_fields",
                 )
 
-    return False, ""
+    return None, "", ""
 
 
-def _extract_receipt_payload(request, data) -> dict:
+def _prepare_receipt_input(request, data) -> dict:
     url = (data.get("url") or "").strip()
     text = (data.get("text") or "").strip()
     image_b64 = (data.get("image_base64") or "").strip()
     mime_type = (data.get("mime_type") or "image/jpeg").strip()
     uploaded = request.FILES.get("image") or request.FILES.get("file")
 
-    if url:
-        return extract_nfce_from_url(url)
+    image_bytes: bytes | None = None
     if uploaded is not None:
         image_bytes = uploaded.read()
-        detected_mime = getattr(uploaded, "content_type", "") or mime_type
-        return extract_nfce_with_ai(
-            image_bytes=image_bytes,
-            mime_type=detected_mime,
-        )
-    if image_b64:
+        mime_type = getattr(uploaded, "content_type", "") or mime_type
+    elif image_b64 and not url:
         if image_b64.startswith("data:") and "," in image_b64:
             header, raw_b64 = image_b64.split(",", 1)
             if ";" in header:
@@ -106,11 +178,38 @@ def _extract_receipt_payload(request, data) -> dict:
             image_bytes = base64.b64decode(raw_b64, validate=True)
         except Exception as exc:
             raise NfceExtractionError("Imagem em base64 inválida.") from exc
+
+    upload_hash = compute_receipt_hash(image_bytes)
+    client_hash = _normalize_receipt_hash(data.get("receipt_hash"))
+    hashes_to_check = {h for h in (upload_hash, client_hash) if h}
+    stored_hash = client_hash or upload_hash
+
+    return {
+        "url": url,
+        "text": text,
+        "image_bytes": image_bytes,
+        "mime_type": mime_type,
+        "upload_hash": upload_hash,
+        "client_hash": client_hash,
+        "hashes_to_check": hashes_to_check,
+        "stored_hash": stored_hash,
+    }
+
+
+def _extract_receipt_payload_from_prepared(prepared: dict) -> dict:
+    if prepared["url"]:
+        return extract_nfce_from_url(prepared["url"])
+    if prepared["image_bytes"] is not None:
         return extract_nfce_with_ai(
-            image_bytes=image_bytes,
-            mime_type=mime_type,
+            image_bytes=prepared["image_bytes"],
+            mime_type=prepared["mime_type"],
         )
-    return extract_nfce_with_ai(text=text)
+    return extract_nfce_with_ai(text=prepared["text"])
+
+
+def _extract_receipt_payload(request, data) -> dict:
+    prepared = _prepare_receipt_input(request, data)
+    return _extract_receipt_payload_from_prepared(prepared)
 
 
 class TransactionViewSet(viewsets.ModelViewSet):
@@ -248,13 +347,17 @@ class NfceExtractAPIView(APIView):
                 status=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
 
-        already_exists, duplicate_reason = _find_existing_receipt_duplicate(
+        existing_tx, duplicate_reason, _ = _find_existing_receipt_duplicate(
             request.user,
             extracted,
         )
-        extracted["already_imported"] = already_exists
+        extracted["already_imported"] = existing_tx is not None
         if duplicate_reason:
             extracted["duplicate_reason"] = duplicate_reason
+        if existing_tx is not None:
+            extracted["existing_transaction"] = TransactionSerializer(
+                existing_tx, context={"request": request}
+            ).data
         return Response(extracted, status=status.HTTP_200_OK)
 
 
@@ -308,29 +411,93 @@ class ImportReceiptAPIView(APIView):
         )
         serializer.is_valid(raise_exception=True)
         auto_save = bool(serializer.validated_data.get("auto_save", True))
+        force_save = bool(serializer.validated_data.get("force_save", False))
 
         try:
-            extracted = _extract_receipt_payload(request, serializer.validated_data)
+            prepared = _prepare_receipt_input(request, serializer.validated_data)
         except NfceExtractionError as exc:
             return Response(
                 {"detail": str(exc)},
                 status=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
 
+        # Camada 2: Bloqueia antes da IA se o SHA-256 exato da imagem já foi importado
+        if not force_save and prepared["hashes_to_check"]:
+            existing_hash_tx = _find_existing_by_receipt_hash(
+                request.user,
+                prepared["hashes_to_check"],
+            )
+            if existing_hash_tx is not None:
+                dup_msg = "Este comprovante/print já foi importado anteriormente."
+                return Response(
+                    {
+                        "code": "duplicate_receipt",
+                        "detail": dup_msg,
+                        "saved": False,
+                        "already_imported": True,
+                        "duplicate_reason": dup_msg,
+                        "duplicate_layer": "image_hash",
+                        "receipt_hash": prepared["stored_hash"],
+                        "existing_transaction": TransactionSerializer(
+                            existing_hash_tx,
+                            context={"request": request},
+                        ).data,
+                        "extracted": None,
+                        "transaction": None,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+        try:
+            extracted = _extract_receipt_payload_from_prepared(prepared)
+        except NfceExtractionError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+
+        if prepared["stored_hash"]:
+            extracted["receipt_hash"] = prepared["stored_hash"]
+
         chave = extracted.get("chave_acesso")
-        already_imported, duplicate_reason = _find_existing_receipt_duplicate(
+        pix_e2e_id = extracted.get("pix_e2e_id")
+        existing_tx, duplicate_reason, duplicate_layer = _find_existing_receipt_duplicate(
             request.user,
             extracted,
         )
+        already_imported = existing_tx is not None
         extracted["already_imported"] = already_imported
         if duplicate_reason:
             extracted["duplicate_reason"] = duplicate_reason
 
         confidence = extracted.get("confidence", "low")
+
+        # Camada 3: Duplicidade semântica pós-extração (chave NFC-e, E2E PIX ou valor+data+emitente)
+        if already_imported and not force_save:
+            return Response(
+                {
+                    "code": "duplicate_receipt",
+                    "detail": duplicate_reason,
+                    "saved": False,
+                    "confidence": confidence,
+                    "already_imported": True,
+                    "duplicate_reason": duplicate_reason,
+                    "duplicate_layer": duplicate_layer,
+                    "receipt_hash": prepared["stored_hash"],
+                    "existing_transaction": TransactionSerializer(
+                        existing_tx,
+                        context={"request": request},
+                    ).data,
+                    "extracted": extracted,
+                    "transaction": None,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
         can_auto_save = (
             auto_save
             and confidence == "high"
-            and not already_imported
+            and (not already_imported or force_save)
             and Decimal(str(extracted.get("valor_total") or "0.00")) > Decimal("0.00")
         )
 
@@ -341,6 +508,12 @@ class ImportReceiptAPIView(APIView):
                     "confidence": confidence,
                     "already_imported": already_imported,
                     "duplicate_reason": duplicate_reason,
+                    "receipt_hash": prepared["stored_hash"],
+                    "existing_transaction": (
+                        TransactionSerializer(existing_tx, context={"request": request}).data
+                        if existing_tx is not None
+                        else None
+                    ),
                     "extracted": extracted,
                     "transaction": None,
                 },
@@ -362,6 +535,8 @@ class ImportReceiptAPIView(APIView):
             "data_emissao": extracted.get("data_emissao"),
             "date": extracted.get("date"),
             "chave_acesso": chave,
+            "pix_e2e_id": pix_e2e_id,
+            "receipt_hash": prepared["stored_hash"],
             "forma_pagamento": pag or "",
             "itens": extracted.get("itens") or [],
             "nfce_url": extracted.get("nfce_url", ""),
@@ -382,16 +557,34 @@ class ImportReceiptAPIView(APIView):
             dup_msg = "Esta NFC-e já foi importada anteriormente."
             extracted["already_imported"] = True
             extracted["duplicate_reason"] = dup_msg
+            concurrent_existing = (
+                Transaction.objects.filter(user=request.user, chave_acesso=chave)
+                .select_related("category_fk")
+                .first()
+                if chave
+                else None
+            )
             return Response(
                 {
+                    "code": "duplicate_receipt",
+                    "detail": dup_msg,
                     "saved": False,
                     "confidence": confidence,
                     "already_imported": True,
                     "duplicate_reason": dup_msg,
+                    "duplicate_layer": "semantic_key",
+                    "receipt_hash": prepared["stored_hash"],
+                    "existing_transaction": (
+                        TransactionSerializer(
+                            concurrent_existing, context={"request": request}
+                        ).data
+                        if concurrent_existing is not None
+                        else None
+                    ),
                     "extracted": extracted,
                     "transaction": None,
                 },
-                status=status.HTTP_200_OK,
+                status=status.HTTP_409_CONFLICT,
             )
 
         handle_event(EVENT_TRANSACTION_CREATED, request.user, instance)

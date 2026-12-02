@@ -621,10 +621,12 @@ class NfceApiTests(TestCase):
             {"image_base64": "data:image/jpeg;base64,aGVsbG8=", "auto_save": True},
             format="json",
         )
-        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(res.data["code"], "duplicate_receipt")
         self.assertFalse(res.data["saved"])
         self.assertTrue(res.data["already_imported"])
         self.assertTrue(bool(res.data["duplicate_reason"]))
+        self.assertIsNotNone(res.data["existing_transaction"])
         self.assertEqual(Transaction.objects.filter(user=self.user).count(), 1)
 
     @override_settings(GEMINI_API_KEY="fake-gemini-key", AI_PROVIDER="gemini")
@@ -663,7 +665,8 @@ class NfceApiTests(TestCase):
             {"image_base64": "data:image/jpeg;base64,aGVsbG8=", "auto_save": True},
             format="json",
         )
-        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(res.data["code"], "duplicate_receipt")
         self.assertFalse(res.data["saved"])
         self.assertTrue(res.data["already_imported"])
         self.assertIsNone(res.data["transaction"])
@@ -1109,6 +1112,160 @@ class NfceApiTests(TestCase):
         payload = res.json()
         self.assertEqual(payload["active_ai_provider"], "groq")
         self.assertEqual(payload["vision_model"], "qwen/qwen3.8-27b")
+
+    @override_settings(
+        AI_PROVIDER="groq",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_same_receipt_file_uploaded_twice_blocks_before_ai_with_409(self, mock_post):
+        groq_ok = MagicMock()
+        groq_ok.status_code = 200
+        groq_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"emitente_nome":"MERCADO HASH","valor_total":42.50,"data_emissao":"2026-12-01","confidence":"high"}'
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = groq_ok
+
+        png_magic = b"\x89PNG\r\n\x1a\n" + b"unique-receipt-bytes-001"
+        res1 = self.client.post(
+            self.import_receipt_url,
+            {"image": SimpleUploadedFile("print.png", png_magic, content_type="image/png"), "auto_save": "true"},
+            format="multipart",
+        )
+        self.assertEqual(res1.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res1.data["saved"])
+        saved_tx = Transaction.objects.get(id=res1.data["transaction"]["id"])
+        self.assertEqual(len(saved_tx.receipt_hash or ""), 64)
+        self.assertEqual(mock_post.call_count, 1)
+
+        # Reenvio do exato mesmo arquivo deve bloquear em 409 sem chamar a IA novamente
+        res2 = self.client.post(
+            self.import_receipt_url,
+            {"image": SimpleUploadedFile("print-copy.png", png_magic, content_type="image/png"), "auto_save": "true"},
+            format="multipart",
+        )
+        self.assertEqual(res2.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(res2.data["code"], "duplicate_receipt")
+        self.assertEqual(res2.data["duplicate_layer"], "image_hash")
+        self.assertTrue(res2.data["already_imported"])
+        self.assertEqual(res2.data["existing_transaction"]["id"], saved_tx.id)
+        self.assertEqual(res2.data["detail"], "Este comprovante/print já foi importado anteriormente.")
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertEqual(Transaction.objects.filter(user=self.user).count(), 1)
+
+    @override_settings(
+        AI_PROVIDER="groq",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_different_prints_same_nfce_key_or_pix_e2e_block_with_409_after_ai(self, mock_post):
+        sample_e2e = "E12345678202612011530ABC12345678"
+
+        def _groq_json(payload_str: str):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {"choices": [{"message": {"content": payload_str}}]}
+            return resp
+
+        mock_post.side_effect = [
+            _groq_json(
+                f'{{"emitente_nome":"LOJA PIX A","valor_total":99.90,"data_emissao":"2026-12-01","e2e_id":"{sample_e2e}","confidence":"high"}}'
+            ),
+            _groq_json(
+                f'{{"emitente_nome":"LOJA PIX A","valor_total":99.90,"data_emissao":"2026-12-01","e2e_id":"{sample_e2e.lower()}","confidence":"high"}}'
+            ),
+        ]
+
+        png_crop_1 = b"\x89PNG\r\n\x1a\n" + b"pix-print-inteiro"
+        png_crop_2 = b"\x89PNG\r\n\x1a\n" + b"pix-print-cortado-diferente"
+
+        res1 = self.client.post(
+            self.import_receipt_url,
+            {"image": SimpleUploadedFile("pix1.png", png_crop_1, content_type="image/png"), "auto_save": "true"},
+            format="multipart",
+        )
+        self.assertEqual(res1.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res1.data["transaction"]["pix_e2e_id"], sample_e2e)
+
+        res2 = self.client.post(
+            self.import_receipt_url,
+            {"image": SimpleUploadedFile("pix2.png", png_crop_2, content_type="image/png"), "auto_save": "true"},
+            format="multipart",
+        )
+        self.assertEqual(res2.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(res2.data["code"], "duplicate_receipt")
+        self.assertEqual(res2.data["duplicate_layer"], "semantic_e2e")
+        self.assertTrue(res2.data["already_imported"])
+        self.assertEqual(res2.data["existing_transaction"]["id"], res1.data["transaction"]["id"])
+        self.assertEqual(Transaction.objects.filter(user=self.user).count(), 1)
+
+    @override_settings(
+        AI_PROVIDER="groq",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_different_prints_semantic_duplicate_allows_force_save(self, mock_post):
+        def _groq_json():
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"emitente_nome":"CAFÉ DO CENTRO","valor_total":24.00,"data_emissao":"2026-12-01","confidence":"high"}'
+                        }
+                    }
+                ]
+            }
+            return resp
+
+        mock_post.side_effect = [_groq_json(), _groq_json(), _groq_json()]
+
+        res1 = self.client.post(
+            self.import_receipt_url,
+            {"image": SimpleUploadedFile("cafe1.png", b"\x89PNG\r\n\x1a\n" + b"cafe-1", content_type="image/png"), "auto_save": "true"},
+            format="multipart",
+        )
+        self.assertEqual(res1.status_code, status.HTTP_201_CREATED)
+
+        res2 = self.client.post(
+            self.import_receipt_url,
+            {"image": SimpleUploadedFile("cafe2.png", b"\x89PNG\r\n\x1a\n" + b"cafe-2", content_type="image/png"), "auto_save": "true"},
+            format="multipart",
+        )
+        self.assertEqual(res2.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(res2.data["duplicate_layer"], "semantic_fields")
+
+        res_forced = self.client.post(
+            self.import_receipt_url,
+            {
+                "image": SimpleUploadedFile("cafe2.png", b"\x89PNG\r\n\x1a\n" + b"cafe-2", content_type="image/png"),
+                "auto_save": "true",
+                "force_save": "true",
+            },
+            format="multipart",
+        )
+        self.assertEqual(res_forced.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res_forced.data["saved"])
+        self.assertEqual(Transaction.objects.filter(user=self.user).count(), 2)
 
 
 

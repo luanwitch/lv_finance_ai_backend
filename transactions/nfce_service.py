@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import ipaddress
 import json
@@ -251,6 +252,24 @@ def extract_chave_acesso(text_or_url: str | None) -> str | None:
         if len(digits) == 44:
             return digits
 
+    return None
+
+
+def compute_receipt_hash(raw_bytes: bytes | None) -> str | None:
+    """Calcula SHA-256 hexadecimal (64 chars) dos bytes de uma imagem/comprovante."""
+    if not raw_bytes:
+        return None
+    return hashlib.sha256(raw_bytes).hexdigest()
+
+
+def extract_pix_e2e_id(text_or_id: str | None) -> str | None:
+    """Extrai o identificador EndToEnd (E2E) de comprovantes PIX brasileiros."""
+    if not text_or_id:
+        return None
+    cleaned = str(text_or_id).strip()
+    m = re.search(r"\b(E\d{8}\d{12}[A-Za-z0-9]{8,15})\b", cleaned, re.IGNORECASE)
+    if m:
+        return m.group(1).upper()
     return None
 
 
@@ -546,6 +565,7 @@ def parse_nfce_xml(xml_content: str, url: str = "") -> dict[str, Any]:
             "data_emissao": dt_emissao.isoformat() if dt_emissao else date_str,
             "date": date_str,
             "chave_acesso": chave,
+            "pix_e2e_id": None,
             "forma_pagamento": forma_pagamento,
             "itens": itens,
             "nfce_url": url,
@@ -700,6 +720,7 @@ def parse_nfce_html(html_content: str, url: str = "") -> dict[str, Any]:
             "data_emissao": dt_emissao.isoformat() if dt_emissao else date_str,
             "date": date_str,
             "chave_acesso": chave,
+            "pix_e2e_id": extract_pix_e2e_id(full_text),
             "forma_pagamento": forma_pagamento,
             "itens": itens,
             "nfce_url": url,
@@ -726,6 +747,7 @@ def parse_nfce_text(raw_text: str) -> dict[str, Any]:
     emitente_cnpj = normalize_cnpj(m_cnpj.group(1)) if m_cnpj else ""
 
     chave = extract_chave_acesso(text)
+    pix_e2e_id = extract_pix_e2e_id(text)
     m_date = re.search(r"(\d{2}/\d{2}/\d{4}(?:\s+\d{2}:\d{2}(?::\d{2})?)?)", text)
     dt_emissao, date_str = parse_nfce_datetime(m_date.group(1) if m_date else None)
 
@@ -765,6 +787,7 @@ def parse_nfce_text(raw_text: str) -> dict[str, Any]:
             "data_emissao": dt_emissao.isoformat() if dt_emissao else date_str,
             "date": date_str,
             "chave_acesso": chave,
+            "pix_e2e_id": pix_e2e_id,
             "forma_pagamento": forma_pagamento,
             "itens": [],
             "nfce_url": "",
@@ -1130,6 +1153,7 @@ def extract_nfce_with_ai(
         '  "emitente_cnpj": string,\n'
         '  "data_emissao": "YYYY-MM-DDTHH:MM:SS" ou "YYYY-MM-DD",\n'
         '  "chave_acesso": string (44 dígitos ou null),\n'
+        '  "e2e_id": string (ID/Código E2E da transação PIX iniciando com E..., ou null),\n'
         '  "forma_pagamento": string,\n'
         '  "categoria": "alimentacao|transporte|moradia|saude|educacao|lazer|investimentos|outros",\n'
         '  "confidence": "high" | "low",\n'
@@ -1439,6 +1463,7 @@ def normalize_ai_nfce_dict(
     emitente_cnpj = normalize_cnpj(str(raw.get("emitente_cnpj") or ""))
     dt_emissao, date_str = parse_nfce_datetime(raw.get("data_emissao"))
     chave = extract_chave_acesso(str(raw.get("chave_acesso") or "")) or extract_chave_acesso(nfce_url)
+    pix_e2e_id = extract_pix_e2e_id(str(raw.get("e2e_id") or raw.get("pix_e2e_id") or ""))
     forma_pagamento = str(raw.get("forma_pagamento") or "").strip()[:80]
 
     raw_itens = raw.get("itens") if isinstance(raw.get("itens"), list) else []
@@ -1485,6 +1510,7 @@ def normalize_ai_nfce_dict(
             "data_emissao": dt_emissao.isoformat() if dt_emissao else date_str,
             "date": date_str,
             "chave_acesso": chave,
+            "pix_e2e_id": pix_e2e_id,
             "forma_pagamento": forma_pagamento,
             "itens": itens,
             "nfce_url": nfce_url,
@@ -1528,6 +1554,8 @@ def _finalize_nfce_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "data_emissao": payload.get("data_emissao"),
         "date": payload.get("date") or timezone.localdate().isoformat(),
         "chave_acesso": payload.get("chave_acesso") or None,
+        "pix_e2e_id": payload.get("pix_e2e_id") or None,
+        "e2e_id": payload.get("pix_e2e_id") or None,
         "forma_pagamento": payload.get("forma_pagamento") or "",
         "itens": payload.get("itens") or [],
         "nfce_url": payload.get("nfce_url") or "",

@@ -38,6 +38,18 @@ class TransactionSerializer(serializers.ModelSerializer):
         allow_null=True,
         allow_blank=True,
     )
+    receipt_hash = serializers.CharField(
+        max_length=64,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
+    pix_e2e_id = serializers.CharField(
+        max_length=64,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
 
     class Meta:
         model = Transaction
@@ -63,6 +75,8 @@ class TransactionSerializer(serializers.ModelSerializer):
             "forma_pagamento",
             "itens",
             "nfce_url",
+            "receipt_hash",
+            "pix_e2e_id",
             "created_at",
             "updated_at",
         )
@@ -129,6 +143,18 @@ class TransactionSerializer(serializers.ModelSerializer):
                     "Esta NFC-e já foi importada anteriormente."
                 )
         return normalized
+
+    def validate_receipt_hash(self, value):
+        if value is None:
+            return None
+        cleaned = str(value).strip().lower()
+        return cleaned or None
+
+    def validate_pix_e2e_id(self, value):
+        if value is None:
+            return None
+        cleaned = str(value).strip().upper()
+        return cleaned or None
 
     def validate_itens(self, value):
         if value is None:
@@ -326,6 +352,8 @@ class NfceExtractSerializer(serializers.Serializer):
 
 class ImportReceiptSerializer(NfceExtractSerializer):
     auto_save = serializers.BooleanField(required=False, default=True)
+    force_save = serializers.BooleanField(required=False, default=False)
+    receipt_hash = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
 
 
 class VoiceParseSerializer(serializers.Serializer):
