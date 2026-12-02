@@ -1973,6 +1973,236 @@ class NfceApiTests(TestCase):
             0,
         )
 
+    def test_recurring_transactions_crud_summary_and_idempotent_materialize(self):
+        from .models import Account, RecurringTransaction
+
+        acc = Account.objects.create(
+            user=self.user,
+            name="Conta Nubank",
+            type=Account.TYPE_CHECKING,
+            institution="nubank",
+        )
+        r_monthly = self.client.post(
+            "/api/transactions/recurring/",
+            {
+                "title": "Internet Fibra",
+                "amount": "120.00",
+                "type": "expense",
+                "category": "moradia",
+                "account": acc.id,
+                "frequency": "monthly",
+                "due_day": 5,
+                "start_date": "2026-11-01",
+                "is_active": True,
+                "auto_generate": True,
+            },
+            format="json",
+        )
+        self.assertEqual(r_monthly.status_code, status.HTTP_201_CREATED)
+        monthly_id = r_monthly.data["id"]
+
+        # Semanal começando terça 2026-12-01 -> 5 terças-feiras em Dezembro 2026 (1, 8, 15, 22, 29)
+        r_weekly = self.client.post(
+            "/api/transactions/recurring/",
+            {
+                "title": "Feira Semanal",
+                "amount": "50.00",
+                "type": "expense",
+                "category": "alimentacao",
+                "frequency": "weekly",
+                "due_day": 1,
+                "start_date": "2026-12-01",
+            },
+            format="json",
+        )
+        self.assertEqual(r_weekly.status_code, status.HTTP_201_CREATED)
+
+        summary_res = self.client.get("/api/transactions/recurring/summary/?month=2026-12")
+        self.assertEqual(summary_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(summary_res.data["committed_expense"], "370.00")
+        self.assertEqual(summary_res.data["pending_occurrences_count"], 6)
+
+        mat_1 = self.client.post(
+            "/api/transactions/recurring/materialize/",
+            {"month": "2026-12"},
+            format="json",
+        )
+        self.assertEqual(mat_1.status_code, status.HTTP_200_OK)
+        self.assertEqual(mat_1.data["created_count"], 6)
+        self.assertEqual(mat_1.data["skipped_count"], 0)
+        self.assertEqual(
+            Transaction.objects.filter(user=self.user, recurring_rule_id=monthly_id).count(),
+            1,
+        )
+
+        # Segunda materialização no mesmo mês NÃO cria duplicatas
+        mat_2 = self.client.post(
+            "/api/transactions/recurring/materialize/",
+            {"month": "2026-12"},
+            format="json",
+        )
+        self.assertEqual(mat_2.status_code, status.HTTP_200_OK)
+        self.assertEqual(mat_2.data["created_count"], 0)
+        self.assertEqual(mat_2.data["skipped_count"], 6)
+
+        # Pausar a regra mensal reduz comprometimento previsto
+        pause_res = self.client.patch(
+            f"/api/transactions/recurring/{monthly_id}/",
+            {"is_active": False},
+            format="json",
+        )
+        self.assertEqual(pause_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(RecurringTransaction.objects.get(pk=monthly_id).is_active)
+        summary_after = self.client.get("/api/transactions/recurring/summary/?month=2026-12")
+        self.assertEqual(summary_after.data["committed_expense"], "250.00")
+
+    def test_reconcile_ofx_and_csv_classifies_and_commits_without_duplicates(self):
+        from .models import Account
+
+        checking = Account.objects.create(
+            user=self.user,
+            name="Conta Inter",
+            type=Account.TYPE_CHECKING,
+            institution="inter",
+        )
+        # 1) Já existente exatamente na data 2026-12-02 (-89.90)
+        Transaction.objects.create(
+            user=self.user,
+            title="SUPERMERCADO CENTRAL",
+            amount=Decimal("89.90"),
+            category="alimentacao",
+            type=Transaction.TYPE_EXPENSE,
+            date="2026-12-02",
+            description="NFC-e · SUPERMERCADO CENTRAL",
+            account=checking,
+        )
+        # 2) Existente com diferença de 2 dias (-25.00 em 2026-12-01 vs 2026-12-03 no extrato -> suggested_match)
+        tx_suggested = Transaction.objects.create(
+            user=self.user,
+            title="UBER VIAGEM",
+            amount=Decimal("25.00"),
+            category="transporte",
+            type=Transaction.TYPE_EXPENSE,
+            date="2026-12-01",
+            description="UBER *TRIP",
+        )
+
+        ofx_content = """OFXHEADER:100
+<OFX>
+<BANKMSGSRSV1>
+<STMTTRNRS>
+<STMTRS>
+<BANKACCTFROM>
+<BANKID>077
+<ACCTID>123456
+</BANKACCTFROM>
+<BANKTRANLIST>
+<STMTTRN>
+<TRNTYPE>DEBIT
+<DTPOSTED>20261202120000[-3:BRT]
+<TRNAMT>-89.90
+<FITID>FITID-EXACT-1
+<MEMO>SUPERMERCADO CENTRAL
+</STMTTRN>
+<STMTTRN>
+<TRNTYPE>DEBIT
+<DTPOSTED>20261203120000[-3:BRT]
+<TRNAMT>-25.00
+<FITID>FITID-SUGGEST-2
+<MEMO>UBER VIAGEM CARTAO
+</STMTTRN>
+<STMTTRN>
+<TRNTYPE>CREDIT
+<DTPOSTED>20261204120000[-3:BRT]
+<TRNAMT>500.00
+<FITID>FITID-MISSING-3
+<MEMO>PIX RECEBIDO CLIENTE VIP
+</STMTTRN>
+</BANKTRANLIST>
+</STMTRS>
+</STMTTRNRS>
+</BANKMSGSRSV1>
+</OFX>"""
+
+        res_ofx = self.client.post(
+            "/api/transactions/reconcile-statement/",
+            {
+                "file": SimpleUploadedFile(
+                    "extrato_inter.ofx",
+                    ofx_content.encode("utf-8"),
+                    content_type="application/x-ofx",
+                ),
+                "account": checking.id,
+            },
+            format="multipart",
+        )
+        self.assertEqual(res_ofx.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_ofx.data["format"], "ofx")
+        self.assertEqual(
+            res_ofx.data["summary"],
+            {"total": 3, "already_recorded": 1, "suggested_match": 1, "missing": 1},
+        )
+        statuses = {item["fitid"]: item["status"] for item in res_ofx.data["items"]}
+        self.assertEqual(statuses["ofx:FITID-EXACT-1"], "already_recorded")
+        self.assertEqual(statuses["ofx:FITID-SUGGEST-2"], "suggested_match")
+        self.assertEqual(statuses["ofx:FITID-MISSING-3"], "missing")
+
+        missing_item = next(i for i in res_ofx.data["items"] if i["status"] == "missing")
+        commit_res = self.client.post(
+            "/api/transactions/reconcile-statement/commit/",
+            {
+                "account": checking.id,
+                "import_items": [missing_item],
+                "confirm_links": [
+                    {
+                        "transaction_id": tx_suggested.id,
+                        "fitid": "ofx:FITID-SUGGEST-2",
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(commit_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(commit_res.data["created_count"], 1)
+        self.assertEqual(commit_res.data["linked_count"], 1)
+
+        tx_suggested.refresh_from_db()
+        self.assertEqual(tx_suggested.statement_fitid, "ofx:FITID-SUGGEST-2")
+        self.assertEqual(tx_suggested.account_id, checking.id)
+
+        # Reenviar o mesmo OFX agora encontra todos já conciliados (ou 0 missing)
+        res_ofx_2 = self.client.post(
+            "/api/transactions/reconcile-statement/",
+            {"content": ofx_content, "filename": "extrato_inter.ofx", "account": checking.id},
+            format="json",
+        )
+        self.assertEqual(res_ofx_2.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_ofx_2.data["summary"]["missing"], 0)
+        self.assertEqual(res_ofx_2.data["summary"]["already_recorded"], 3)
+
+        # CSV brasileiro com separador `;`, data DD/MM/YYYY e valor "R$ -1.234,56"
+        csv_content = "Data;Histórico;Valor;Identificador\n05/12/2026;ALUGUEL APTO;R$ -1.234,56;CSV-ALU-1\n06/12/2026;REEMBOLSO PIX;250,50;CSV-REE-2\n"
+        res_csv = self.client.post(
+            "/api/transactions/reconcile-statement/",
+            {
+                "file": SimpleUploadedFile(
+                    "extrato.csv",
+                    csv_content.encode("latin-1"),
+                    content_type="text/csv",
+                ),
+                "account": checking.id,
+            },
+            format="multipart",
+        )
+        self.assertEqual(res_csv.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_csv.data["format"], "csv")
+        self.assertEqual(res_csv.data["summary"]["missing"], 2)
+        self.assertEqual(res_csv.data["items"][0]["amount"], "1234.56")
+        self.assertEqual(res_csv.data["items"][0]["type"], "expense")
+        self.assertEqual(res_csv.data["items"][1]["amount"], "250.50")
+        self.assertEqual(res_csv.data["items"][1]["type"], "income")
+
+
 
 
 

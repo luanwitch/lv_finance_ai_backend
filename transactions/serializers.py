@@ -5,7 +5,7 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from .categories import CATEGORY_MAP, CATEGORY_SLUGS
-from .models import Account, Transaction, compute_tributo_total
+from .models import Account, RecurringTransaction, Transaction, compute_tributo_total
 from .nfce_service import (
     extract_chave_acesso,
     normalize_cnpj,
@@ -13,6 +13,7 @@ from .nfce_service import (
     parse_nfce_datetime,
 )
 from .phase2_service import detect_bank_hint, get_credit_card_invoice_range
+from .phase3_service import compute_recurring_occurrences_in_month
 
 
 class AccountSerializer(serializers.ModelSerializer):
@@ -274,6 +275,8 @@ class TransactionSerializer(serializers.ModelSerializer):
             "installment_number",
             "installment_group_id",
             "installment_amount_mode",
+            "recurring_rule",
+            "statement_fitid",
             "has_receipt",
             "tax_amount",
             "created_at",
@@ -282,6 +285,8 @@ class TransactionSerializer(serializers.ModelSerializer):
         read_only_fields = (
             "id",
             "installment_group_id",
+            "recurring_rule",
+            "statement_fitid",
             "has_receipt",
             "created_at",
             "updated_at",
@@ -616,3 +621,166 @@ class VoiceParseSerializer(serializers.Serializer):
                 "Envie um arquivo de áudio, audio_base64 ou texto para interpretação."
             )
         return attrs
+
+
+class RecurringTransactionSerializer(serializers.ModelSerializer):
+    account_detail = serializers.SerializerMethodField()
+    materialized_in_month = serializers.SerializerMethodField()
+    expected_dates = serializers.SerializerMethodField()
+    account = serializers.PrimaryKeyRelatedField(
+        queryset=Account.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+
+    class Meta:
+        model = RecurringTransaction
+        fields = (
+            "id",
+            "title",
+            "description",
+            "amount",
+            "type",
+            "category",
+            "account",
+            "account_detail",
+            "frequency",
+            "due_day",
+            "start_date",
+            "end_date",
+            "is_active",
+            "auto_generate",
+            "last_generated_date",
+            "materialized_in_month",
+            "expected_dates",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = (
+            "id",
+            "last_generated_date",
+            "materialized_in_month",
+            "expected_dates",
+            "created_at",
+            "updated_at",
+        )
+
+    def validate_title(self, value):
+        cleaned = str(value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("Informe o título da recorrência.")
+        return cleaned[:150]
+
+    def validate_amount(self, value):
+        if value <= Decimal("0.00"):
+            raise serializers.ValidationError("O valor deve ser maior que zero.")
+        return value
+
+    def validate_due_day(self, value):
+        if value < 1 or value > 31:
+            raise serializers.ValidationError("O dia de vencimento deve estar entre 1 e 31.")
+        return value
+
+    def validate_category(self, value):
+        slug = (value or "").strip().lower()
+        if not slug:
+            return "outros"
+        if slug not in CATEGORY_SLUGS:
+            raise serializers.ValidationError("Categoria desconhecida.")
+        return slug
+
+    def validate_account(self, value):
+        if value is None:
+            return None
+        request = self.context.get("request")
+        if request is not None and value.user_id != request.user.id:
+            raise serializers.ValidationError("Conta ou cartão inválido.")
+        return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        start = attrs.get("start_date") or (self.instance.start_date if self.instance else None)
+        end = attrs.get("end_date") if "end_date" in attrs else (self.instance.end_date if self.instance else None)
+        if start and end and end < start:
+            raise serializers.ValidationError(
+                {"end_date": ["A data de término não pode ser anterior à data de início."]}
+            )
+        return attrs
+
+    def get_account_detail(self, obj: RecurringTransaction):
+        acc = getattr(obj, "account", None)
+        if acc is None:
+            return None
+        return {
+            "id": acc.id,
+            "name": acc.name,
+            "type": acc.type,
+            "institution": acc.institution,
+            "color": acc.color,
+        }
+
+    def _target_ym(self) -> tuple[int, int]:
+        now = timezone.localdate()
+        return (
+            int(self.context.get("target_year") or now.year),
+            int(self.context.get("target_month") or now.month),
+        )
+
+    def get_expected_dates(self, obj: RecurringTransaction) -> list[str]:
+        year, month = self._target_ym()
+        return [d.isoformat() for d in compute_recurring_occurrences_in_month(obj, year, month)]
+
+    def get_materialized_in_month(self, obj: RecurringTransaction) -> bool:
+        year, month = self._target_ym()
+        occs = compute_recurring_occurrences_in_month(obj, year, month)
+        if not occs:
+            return False
+        existing_dates = set(
+            Transaction.objects.filter(
+                user=obj.user,
+                recurring_rule=obj,
+                date__in=occs,
+            ).values_list("date", flat=True)
+        )
+        return all(d in existing_dates for d in occs)
+
+
+class MaterializeRecurringSerializer(serializers.Serializer):
+    month = serializers.RegexField(regex=r"^\d{4}-\d{2}$", required=False)
+    rule_id = serializers.IntegerField(required=False, allow_null=True)
+    rule_ids = serializers.ListField(
+        child=serializers.IntegerField(),
+        required=False,
+    )
+    include_manual = serializers.BooleanField(required=False, default=True)
+
+
+class ReconcileStatementSerializer(serializers.Serializer):
+    content = serializers.CharField(required=False, allow_blank=True)
+    filename = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
+    account = serializers.IntegerField(required=False, allow_null=True)
+    auto_import = serializers.BooleanField(required=False, default=False)
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        has_file = bool(request and (request.FILES.get("file") or request.FILES.get("statement")))
+        content = (attrs.get("content") or "").strip()
+        if not has_file and not content:
+            raise serializers.ValidationError(
+                "Envie um arquivo .ofx/.csv ou o conteúdo de texto do extrato."
+            )
+        return attrs
+
+
+class ReconcileCommitSerializer(serializers.Serializer):
+    account = serializers.IntegerField(required=False, allow_null=True)
+    import_items = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+        default=list,
+    )
+    confirm_links = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+        default=list,
+    )

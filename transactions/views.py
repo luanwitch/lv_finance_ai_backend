@@ -21,7 +21,7 @@ from gamification.services import (
     handle_event,
 )
 
-from .models import Account, Transaction
+from .models import Account, RecurringTransaction, Transaction
 from .nfce_service import (
     NfceExtractionError,
     NfceRateLimitError,
@@ -36,10 +36,22 @@ from .phase2_service import (
     get_credit_card_invoice_range,
     match_user_account_for_receipt,
 )
+from .phase3_service import (
+    StatementParseError,
+    commit_statement_reconciliation,
+    get_recurring_summary_for_user,
+    materialize_recurring_for_user,
+    parse_statement_file,
+    reconcile_statement_entries,
+)
 from .serializers import (
     AccountSerializer,
     ImportReceiptSerializer,
+    MaterializeRecurringSerializer,
     NfceExtractSerializer,
+    ReconcileCommitSerializer,
+    ReconcileStatementSerializer,
+    RecurringTransactionSerializer,
     TransactionSerializer,
     VoiceParseSerializer,
 )
@@ -970,3 +982,187 @@ class ParseVoiceTransactionAPIView(APIView):
             )
 
         return Response(parsed, status=status.HTTP_200_OK)
+
+
+class RecurringTransactionViewSet(viewsets.ModelViewSet):
+    """CRUD, resumo mensal e materialização de recorrências e contas fixas."""
+
+    serializer_class = RecurringTransactionSerializer
+    permission_classes = [IsAuthenticated]
+
+    def _resolve_target_month(self) -> tuple[int, int]:
+        now = timezone.localdate()
+        month_param = (self.request.query_params.get("month") or "").strip()
+        if month_param:
+            try:
+                parsed = datetime.strptime(month_param, "%Y-%m")
+                return parsed.year, parsed.month
+            except ValueError:
+                pass
+        return now.year, now.month
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        year, month = self._resolve_target_month()
+        ctx["target_year"] = year
+        ctx["target_month"] = month
+        return ctx
+
+    def get_queryset(self):
+        return RecurringTransaction.objects.filter(user=self.request.user).select_related("account")
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+    @action(detail=False, methods=["get"], url_path="summary")
+    def summary(self, request):
+        year, month = self._resolve_target_month()
+        return Response(get_recurring_summary_for_user(request.user, year=year, month=month))
+
+    @action(detail=False, methods=["post"], url_path="materialize")
+    def materialize(self, request):
+        serializer = MaterializeRecurringSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        now = timezone.localdate()
+        year, month = now.year, now.month
+        month_str = serializer.validated_data.get("month")
+        if month_str:
+            parsed = datetime.strptime(month_str, "%Y-%m")
+            year, month = parsed.year, parsed.month
+
+        rule_ids = list(serializer.validated_data.get("rule_ids") or [])
+        single_id = serializer.validated_data.get("rule_id")
+        if single_id:
+            rule_ids.append(single_id)
+
+        result = materialize_recurring_for_user(
+            request.user,
+            year=year,
+            month=month,
+            rule_ids=rule_ids or None,
+            include_manual=bool(serializer.validated_data.get("include_manual", True)),
+        )
+        return Response(
+            {
+                "month": result["month"],
+                "created_count": result["created_count"],
+                "skipped_count": result["skipped_count"],
+                "transactions": TransactionSerializer(
+                    result["transactions"],
+                    many=True,
+                    context={"request": request},
+                ).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class ReconcileStatementAPIView(APIView):
+    """POST /api/transactions/reconcile-statement/ — analisa .ofx/.csv e cruza com lançamentos."""
+
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+
+    def post(self, request):
+        serializer = ReconcileStatementSerializer(
+            data=request.data,
+            context={"request": request},
+        )
+        serializer.is_valid(raise_exception=True)
+
+        uploaded = request.FILES.get("file") or request.FILES.get("statement")
+        if uploaded is not None:
+            raw_bytes = uploaded.read()
+            filename = serializer.validated_data.get("filename") or getattr(uploaded, "name", "") or ""
+        else:
+            content = serializer.validated_data.get("content") or ""
+            raw_bytes = content.encode("utf-8")
+            filename = serializer.validated_data.get("filename") or ""
+
+        acc_id = serializer.validated_data.get("account")
+        account = None
+        if acc_id is not None:
+            account = Account.objects.filter(user=request.user, pk=acc_id).first()
+            if account is None:
+                return Response(
+                    {"detail": "Conta ou cartão inválido."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        try:
+            stmt_format, entries = parse_statement_file(raw_bytes, filename=filename)
+        except StatementParseError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+
+        reconciled = reconcile_statement_entries(request.user, entries, account=account)
+        payload: dict = {
+            "format": stmt_format,
+            "account_id": account.id if account else None,
+            **reconciled,
+        }
+
+        if serializer.validated_data.get("auto_import"):
+            missing_items = [item for item in reconciled["items"] if item["status"] == "missing"]
+            committed = commit_statement_reconciliation(
+                request.user,
+                import_items=missing_items,
+                confirm_links=[],
+                account=account,
+            )
+            payload["commit_result"] = {
+                "created_count": committed["created_count"],
+                "linked_count": committed["linked_count"],
+                "skipped_count": committed["skipped_count"],
+                "transactions": TransactionSerializer(
+                    committed["transactions"],
+                    many=True,
+                    context={"request": request},
+                ).data,
+            }
+
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class ReconcileStatementCommitAPIView(APIView):
+    """POST /api/transactions/reconcile-statement/commit/ — importa itens ausentes e confirma vínculos."""
+
+    permission_classes = [IsAuthenticated]
+    parser_classes = [JSONParser]
+
+    def post(self, request):
+        serializer = ReconcileCommitSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        acc_id = serializer.validated_data.get("account")
+        account = None
+        if acc_id is not None:
+            account = Account.objects.filter(user=request.user, pk=acc_id).first()
+            if account is None:
+                return Response(
+                    {"detail": "Conta ou cartão inválido."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        committed = commit_statement_reconciliation(
+            request.user,
+            import_items=serializer.validated_data.get("import_items") or [],
+            confirm_links=serializer.validated_data.get("confirm_links") or [],
+            account=account,
+        )
+        return Response(
+            {
+                "created_count": committed["created_count"],
+                "linked_count": committed["linked_count"],
+                "skipped_count": committed["skipped_count"],
+                "transactions": TransactionSerializer(
+                    committed["transactions"],
+                    many=True,
+                    context={"request": request},
+                ).data,
+            },
+            status=status.HTTP_200_OK,
+        )

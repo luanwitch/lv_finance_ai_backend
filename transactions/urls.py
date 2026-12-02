@@ -7,6 +7,9 @@ from .views import (
     NfceExtractAPIView,
     NfceImportAPIView,
     ParseVoiceTransactionAPIView,
+    ReconcileStatementAPIView,
+    ReconcileStatementCommitAPIView,
+    RecurringTransactionViewSet,
     TransactionViewSet,
 )
 
@@ -17,6 +20,11 @@ router.register(
     basename="account",
 )
 router.register(
+    "recurring",
+    RecurringTransactionViewSet,
+    basename="recurring-transaction",
+)
+router.register(
     "transactions",
     TransactionViewSet,
     basename="transaction",
@@ -25,6 +33,16 @@ router.register(
 urlpatterns = [
     path("import-receipt/", ImportReceiptAPIView.as_view(), name="import-receipt"),
     path("parse-voice/", ParseVoiceTransactionAPIView.as_view(), name="parse-voice"),
+    path(
+        "reconcile-statement/",
+        ReconcileStatementAPIView.as_view(),
+        name="reconcile-statement",
+    ),
+    path(
+        "reconcile-statement/commit/",
+        ReconcileStatementCommitAPIView.as_view(),
+        name="reconcile-statement-commit",
+    ),
     path("nfce/extract/", NfceExtractAPIView.as_view(), name="nfce-extract"),
     path("nfce/import/", NfceImportAPIView.as_view(), name="nfce-import"),
     path("", include(router.urls)),

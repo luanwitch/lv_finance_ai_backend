@@ -119,6 +119,70 @@ class Account(models.Model):
         return f"{self.name} ({self.get_type_display()})"
 
 
+class RecurringTransaction(models.Model):
+    FREQ_MONTHLY = "monthly"
+    FREQ_WEEKLY = "weekly"
+    FREQ_YEARLY = "yearly"
+
+    FREQUENCY_CHOICES = (
+        (FREQ_MONTHLY, "Mensal"),
+        (FREQ_WEEKLY, "Semanal"),
+        (FREQ_YEARLY, "Anual"),
+    )
+
+    TYPE_INCOME = "income"
+    TYPE_EXPENSE = "expense"
+    TYPE_CHOICES = (
+        (TYPE_EXPENSE, "Despesa"),
+        (TYPE_INCOME, "Receita"),
+    )
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="recurring_transactions",
+    )
+    title = models.CharField(max_length=150)
+    description = models.TextField(blank=True, default="")
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    type = models.CharField(
+        max_length=20,
+        choices=TYPE_CHOICES,
+        default=TYPE_EXPENSE,
+    )
+    category = models.CharField(max_length=60, blank=True, default="outros")
+    account = models.ForeignKey(
+        "transactions.Account",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="recurring_transactions",
+    )
+    frequency = models.CharField(
+        max_length=16,
+        choices=FREQUENCY_CHOICES,
+        default=FREQ_MONTHLY,
+    )
+    due_day = models.PositiveSmallIntegerField(default=1)
+    start_date = models.DateField()
+    end_date = models.DateField(null=True, blank=True, default=None)
+    is_active = models.BooleanField(default=True)
+    auto_generate = models.BooleanField(default=True)
+    last_generated_date = models.DateField(null=True, blank=True, default=None)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["due_day", "title", "id"]
+        indexes = [
+            models.Index(fields=["user", "is_active"]),
+            models.Index(fields=["user", "frequency"]),
+        ]
+
+    def __str__(self):
+        return f"{self.title} ({self.get_frequency_display()})"
+
+
 class Transaction(models.Model):
     TYPE_INCOME = "income"
     TYPE_EXPENSE = "expense"
@@ -280,6 +344,20 @@ class Transaction(models.Model):
         default=None,
         db_index=True,
     )
+    recurring_rule = models.ForeignKey(
+        "transactions.RecurringTransaction",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="generated_transactions",
+    )
+    statement_fitid = models.CharField(
+        max_length=128,
+        null=True,
+        blank=True,
+        default=None,
+        db_index=True,
+    )
 
     created_at = models.DateTimeField(
         auto_now_add=True,
@@ -303,6 +381,8 @@ class Transaction(models.Model):
             models.Index(fields=["user", "pix_e2e_id"]),
             models.Index(fields=["user", "account"]),
             models.Index(fields=["user", "installment_group_id"]),
+            models.Index(fields=["user", "recurring_rule"]),
+            models.Index(fields=["user", "statement_fitid"]),
         ]
 
         constraints = [
@@ -315,6 +395,16 @@ class Transaction(models.Model):
                 fields=["user", "installment_group_id", "installment_number"],
                 condition=Q(installment_group_id__isnull=False) & Q(installment_number__isnull=False),
                 name="unique_user_installment_slot",
+            ),
+            models.UniqueConstraint(
+                fields=["user", "recurring_rule", "date"],
+                condition=Q(recurring_rule__isnull=False),
+                name="unique_user_recurring_occurrence",
+            ),
+            models.UniqueConstraint(
+                fields=["user", "statement_fitid"],
+                condition=Q(statement_fitid__isnull=False) & ~Q(statement_fitid=""),
+                name="unique_user_statement_fitid",
             ),
         ]
 
