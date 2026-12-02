@@ -1608,6 +1608,153 @@ class NfceApiTests(TestCase):
         self.assertEqual(res.data["code"], "rate_limit_exceeded")
         self.assertEqual(res.data["retry_after"], 4)
 
+    @patch("transactions.views._extract_receipt_payload_from_prepared")
+    def test_import_receipt_stores_compressed_thumbnail_and_serves_receipt_endpoint(
+        self, mock_extract
+    ):
+        import io
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGB", (1200, 1600), (245, 245, 250))
+        draw = ImageDraw.Draw(img)
+        for y in range(40, 1560, 40):
+            draw.rectangle([80, y, 1120, y + 18], fill=(30, 40, 80))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        large_png_bytes = buf.getvalue()
+
+        mock_extract.return_value = {
+            "type": "expense",
+            "valor_total": Decimal("129.90"),
+            "tributo_federal": Decimal("4.50"),
+            "tributo_estadual": Decimal("8.00"),
+            "tributo_municipal": Decimal("0.00"),
+            "tributo_total": Decimal("12.50"),
+            "emitente_nome": "SUPERMERCADO MINIATURA TESTE",
+            "emitente_cnpj": "",
+            "data_emissao": None,
+            "date": "2026-12-02",
+            "chave_acesso": None,
+            "pix_e2e_id": None,
+            "forma_pagamento": "Pix",
+            "itens": [],
+            "nfce_url": "",
+            "category": "alimentacao",
+            "source": "ai_vision",
+            "confidence": "high",
+        }
+
+        res = self.client.post(
+            self.import_receipt_url,
+            {
+                "image": SimpleUploadedFile("receipt.png", large_png_bytes, content_type="image/png"),
+                "auto_save": "true",
+            },
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res.data["saved"])
+        tx_data = res.data["transaction"]
+        self.assertTrue(tx_data["has_receipt"])
+        self.assertNotIn("receipt_thumbnail", tx_data)
+
+        tx_id = tx_data["id"]
+        saved_tx = Transaction.objects.get(pk=tx_id)
+        self.assertIsNotNone(saved_tx.receipt_thumbnail)
+        thumb_raw = bytes(saved_tx.receipt_thumbnail)
+        self.assertGreater(len(thumb_raw), 0)
+        self.assertLessEqual(len(thumb_raw), 80 * 1024)
+        with Image.open(io.BytesIO(thumb_raw)) as thumb_img:
+            self.assertLessEqual(thumb_img.width, 600)
+
+        # Listagem expõe has_receipt sem vazar bytes da miniatura
+        list_res = self.client.get("/api/transactions/transactions/")
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+        row = next(item for item in list_res.data if item["id"] == tx_id)
+        self.assertTrue(row["has_receipt"])
+        self.assertNotIn("receipt_thumbnail", row)
+
+        # Endpoint /receipt/ retorna JSON com data_url leve
+        receipt_res = self.client.get(f"/api/transactions/transactions/{tx_id}/receipt/")
+        self.assertEqual(receipt_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(receipt_res.data["id"], tx_id)
+        self.assertTrue(receipt_res.data["data_url"].startswith("data:image/"))
+        self.assertEqual(receipt_res.data["size_bytes"], len(thumb_raw))
+
+        # ?raw=1 retorna imagem binária direta
+        raw_res = self.client.get(f"/api/transactions/transactions/{tx_id}/receipt/?raw=1")
+        self.assertEqual(raw_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(raw_res["Content-Type"].startswith("image/"))
+        self.assertEqual(raw_res.content, thumb_raw)
+
+        # Outro usuário recebe 404
+        other_user = User.objects.create_user(
+            email="other_receipt@example.com",
+            password="StrongPassword123!",
+        )
+        other_client = APIClient()
+        other_client.force_authenticate(user=other_user)
+        forbidden_res = other_client.get(f"/api/transactions/transactions/{tx_id}/receipt/")
+        self.assertEqual(forbidden_res.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_nfce_import_stores_thumbnail_and_missing_receipt_returns_404(self):
+        import base64
+        import io
+        from PIL import Image
+
+        img = Image.new("RGB", (900, 1200), (20, 120, 80))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG")
+        data_url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+        with_img_res = self.client.post(
+            self.import_url,
+            {
+                "type": "expense",
+                "valor_total": "55.00",
+                "tributo_federal": "2.00",
+                "tributo_estadual": "3.00",
+                "tributo_municipal": "0.00",
+                "tributo_total": "5.00",
+                "emitente_nome": "FARMACIA THUMB IMPORT",
+                "emitente_cnpj": "",
+                "date": "2026-12-02",
+                "category": "saude",
+                "image_base64": data_url,
+            },
+            format="json",
+        )
+        self.assertEqual(with_img_res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(with_img_res.data["has_receipt"])
+        tx_with_id = with_img_res.data["id"]
+
+        rec_ok = self.client.get(f"/api/transactions/transactions/{tx_with_id}/receipt/")
+        self.assertEqual(rec_ok.status_code, status.HTTP_200_OK)
+        with Image.open(io.BytesIO(base64.b64decode(rec_ok.data["image_base64"]))) as saved_thumb:
+            self.assertLessEqual(saved_thumb.width, 600)
+
+        without_img_res = self.client.post(
+            self.import_url,
+            {
+                "type": "expense",
+                "valor_total": "19.90",
+                "tributo_federal": "0.00",
+                "tributo_estadual": "0.00",
+                "tributo_municipal": "0.00",
+                "tributo_total": "0.00",
+                "emitente_nome": "PADARIA SEM FOTO",
+                "emitente_cnpj": "",
+                "date": "2026-12-02",
+                "category": "alimentacao",
+            },
+            format="json",
+        )
+        self.assertEqual(without_img_res.status_code, status.HTTP_201_CREATED)
+        self.assertFalse(without_img_res.data["has_receipt"])
+        rec_404 = self.client.get(
+            f"/api/transactions/transactions/{without_img_res.data['id']}/receipt/"
+        )
+        self.assertEqual(rec_404.status_code, status.HTTP_404_NOT_FOUND)
 
 
 

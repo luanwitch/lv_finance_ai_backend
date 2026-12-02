@@ -171,6 +171,16 @@ class Transaction(models.Model):
         blank=True,
         default=None,
     )
+    receipt_thumbnail = models.BinaryField(
+        null=True,
+        blank=True,
+        default=None,
+    )
+    receipt_mime_type = models.CharField(
+        max_length=50,
+        blank=True,
+        default="",
+    )
 
     created_at = models.DateTimeField(
         auto_now_add=True,

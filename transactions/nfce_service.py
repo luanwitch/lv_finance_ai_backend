@@ -270,6 +270,66 @@ def compute_receipt_hash(raw_bytes: bytes | None) -> str | None:
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
+def build_receipt_thumbnail(
+    raw_bytes: bytes | None,
+    *,
+    max_width: int = 600,
+    max_bytes: int = 80 * 1024,
+) -> tuple[bytes | None, str]:
+    """Redimensiona e comprime um comprovante para miniatura leve (<=600px, <=80KB)."""
+    if not raw_bytes:
+        return None, ""
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as opened:
+            img = ImageOps.exif_transpose(opened)
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                rgb = bg
+            elif img.mode != "RGB":
+                rgb = img.convert("RGB")
+            else:
+                rgb = img.copy()
+    except Exception:
+        return None, ""
+
+    best_bytes: bytes | None = None
+    best_mime = ""
+    width_candidates = [max_width, 480, 360]
+
+    for target_width in width_candidates:
+        working = rgb
+        if working.width > target_width:
+            ratio = target_width / float(working.width)
+            new_height = max(1, round(working.height * ratio))
+            working = working.resize((target_width, new_height), Image.Resampling.LANCZOS)
+
+        for fmt, mime, qualities in (
+            ("WEBP", "image/webp", (78, 65, 52, 40)),
+            ("JPEG", "image/jpeg", (76, 62, 48, 36)),
+        ):
+            for quality in qualities:
+                buf = io.BytesIO()
+                save_kwargs: dict[str, Any] = {"format": fmt, "quality": quality}
+                if fmt == "WEBP":
+                    save_kwargs["method"] = 4
+                else:
+                    save_kwargs["optimize"] = True
+                try:
+                    working.save(buf, **save_kwargs)
+                except Exception:
+                    break
+                encoded = buf.getvalue()
+                if best_bytes is None or len(encoded) < len(best_bytes):
+                    best_bytes = encoded
+                    best_mime = mime
+                if len(encoded) <= max_bytes:
+                    return encoded, mime
+
+    return best_bytes, best_mime
+
+
 def extract_pix_e2e_id(text_or_id: str | None) -> str | None:
     """Extrai o identificador EndToEnd (E2E) de comprovantes PIX brasileiros."""
     if not text_or_id:

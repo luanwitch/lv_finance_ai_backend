@@ -5,7 +5,8 @@ import re
 import unicodedata
 
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Q, Sum
+from django.db.models import BooleanField, Case, Count, Q, Sum, Value, When
+from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -24,6 +25,7 @@ from .models import Transaction
 from .nfce_service import (
     NfceExtractionError,
     NfceRateLimitError,
+    build_receipt_thumbnail,
     compute_receipt_hash,
     extract_nfce_from_url,
     extract_nfce_with_ai,
@@ -165,10 +167,13 @@ def _find_existing_receipt_duplicate(
     return None, "", ""
 
 
-def _prepare_receipt_input(request, data) -> dict:
-    url = (data.get("url") or "").strip()
-    text = (data.get("text") or "").strip()
-    image_b64 = (data.get("image_base64") or "").strip()
+def _decode_receipt_image_from_request(request, data: dict) -> tuple[bytes | None, str]:
+    image_b64 = (
+        data.get("image_base64")
+        or data.get("receipt_image_base64")
+        or data.get("receipt_thumbnail_base64")
+        or ""
+    ).strip()
     mime_type = (data.get("mime_type") or "image/jpeg").strip()
     uploaded = request.FILES.get("image") or request.FILES.get("file")
 
@@ -176,7 +181,7 @@ def _prepare_receipt_input(request, data) -> dict:
     if uploaded is not None:
         image_bytes = uploaded.read()
         mime_type = getattr(uploaded, "content_type", "") or mime_type
-    elif image_b64 and not url:
+    elif image_b64:
         if image_b64.startswith("data:") and "," in image_b64:
             header, raw_b64 = image_b64.split(",", 1)
             if ";" in header:
@@ -187,6 +192,13 @@ def _prepare_receipt_input(request, data) -> dict:
             image_bytes = base64.b64decode(raw_b64, validate=True)
         except Exception as exc:
             raise NfceExtractionError("Imagem em base64 inválida.") from exc
+    return image_bytes, mime_type
+
+
+def _prepare_receipt_input(request, data) -> dict:
+    url = (data.get("url") or "").strip()
+    text = (data.get("text") or "").strip()
+    image_bytes, mime_type = _decode_receipt_image_from_request(request, data)
 
     upload_hash = compute_receipt_hash(image_bytes)
     client_hash = _normalize_receipt_hash(data.get("receipt_hash"))
@@ -231,6 +243,17 @@ class TransactionViewSet(viewsets.ModelViewSet):
             Transaction.objects
             .filter(user=self.request.user)
             .select_related("category_fk")
+            .defer("receipt_thumbnail")
+            .annotate(
+                _has_receipt=Case(
+                    When(
+                        Q(receipt_thumbnail__isnull=False) & ~Q(receipt_thumbnail=b""),
+                        then=Value(True),
+                    ),
+                    default=Value(False),
+                    output_field=BooleanField(),
+                )
+            )
         )
         params = getattr(self.request, "query_params", {})
         tx_type = (params.get("type") or "").strip()
@@ -332,6 +355,45 @@ class TransactionViewSet(viewsets.ModelViewSet):
             "transactions": agg["total_count"] or 0,
         })
 
+    @action(detail=True, methods=["get"], url_path="receipt")
+    def receipt(self, request, pk=None):
+        """Retorna a miniatura comprimida do comprovante vinculada ao lançamento."""
+        obj = (
+            Transaction.objects.filter(user=request.user, pk=pk)
+            .only("id", "title", "receipt_thumbnail", "receipt_mime_type")
+            .first()
+        )
+        if obj is None or not obj.receipt_thumbnail:
+            return Response(
+                {"detail": "Nenhum comprovante anexado a este lançamento."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        raw_bytes = bytes(obj.receipt_thumbnail)
+        mime_type = obj.receipt_mime_type or "image/webp"
+
+        if request.query_params.get("raw") in {"1", "true", "yes"} or request.query_params.get(
+            "download"
+        ) in {"1", "true", "yes"}:
+            resp = HttpResponse(raw_bytes, content_type=mime_type)
+            resp["Cache-Control"] = "private, max-age=3600"
+            if request.query_params.get("download") in {"1", "true", "yes"}:
+                ext = "webp" if "webp" in mime_type else "jpg"
+                resp["Content-Disposition"] = f'attachment; filename="comprovante-{obj.id}.{ext}"'
+            return resp
+
+        encoded = base64.b64encode(raw_bytes).decode("ascii")
+        return Response(
+            {
+                "id": obj.id,
+                "mime_type": mime_type,
+                "image_base64": encoded,
+                "data_url": f"data:{mime_type};base64,{encoded}",
+                "size_bytes": len(raw_bytes),
+            },
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
+
 
 class NfceExtractAPIView(APIView):
     """Extrai dados fiscais (total, tributos IBPT, emitente e itens) de URL SEFAZ, texto ou imagem."""
@@ -384,9 +446,32 @@ class NfceImportAPIView(APIView):
     """Persiste uma NFC-e extraída como despesa vinculada ao usuário autenticado."""
 
     permission_classes = [IsAuthenticated]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def post(self, request):
-        payload = dict(request.data)
+        payload = (
+            request.data.dict()
+            if hasattr(request.data, "dict")
+            else dict(request.data)
+        )
+        try:
+            image_bytes, _ = _decode_receipt_image_from_request(request, payload)
+        except NfceExtractionError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+
+        for helper_key in (
+            "image",
+            "file",
+            "image_base64",
+            "receipt_image_base64",
+            "receipt_thumbnail_base64",
+            "mime_type",
+        ):
+            payload.pop(helper_key, None)
+
         raw_type = str(payload.get("type") or "").strip().lower()
         if raw_type not in {Transaction.TYPE_EXPENSE, Transaction.TYPE_INCOME}:
             payload["type"] = Transaction.TYPE_EXPENSE
@@ -400,12 +485,18 @@ class NfceImportAPIView(APIView):
                 + (f" ({pag})" if pag else "")
             )
 
+        thumb_bytes, thumb_mime = build_receipt_thumbnail(image_bytes)
+
         serializer = TransactionSerializer(
             data=payload,
             context={"request": request},
         )
         serializer.is_valid(raise_exception=True)
-        instance = serializer.save(user=request.user)
+        save_kwargs = {"user": request.user}
+        if thumb_bytes:
+            save_kwargs["receipt_thumbnail"] = thumb_bytes
+            save_kwargs["receipt_mime_type"] = thumb_mime
+        instance = serializer.save(**save_kwargs)
         handle_event(EVENT_TRANSACTION_CREATED, request.user, instance)
         return Response(
             TransactionSerializer(instance, context={"request": request}).data,
@@ -583,14 +674,20 @@ class ImportReceiptAPIView(APIView):
             "description": f"{desc_prefix} · {emitente}" + (f" ({pag})" if pag else ""),
         }
 
+        thumb_bytes, thumb_mime = build_receipt_thumbnail(prepared["image_bytes"])
+
         tx_serializer = TransactionSerializer(
             data=tx_payload,
             context={"request": request},
         )
         tx_serializer.is_valid(raise_exception=True)
+        save_kwargs = {"user": request.user}
+        if thumb_bytes:
+            save_kwargs["receipt_thumbnail"] = thumb_bytes
+            save_kwargs["receipt_mime_type"] = thumb_mime
         try:
             with transaction.atomic():
-                instance = tx_serializer.save(user=request.user)
+                instance = tx_serializer.save(**save_kwargs)
         except IntegrityError:
             dup_msg = "Esta NFC-e já foi importada anteriormente."
             extracted["already_imported"] = True

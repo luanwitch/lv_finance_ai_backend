@@ -29,6 +29,7 @@ class FlexibleDateTimeField(serializers.DateTimeField):
 
 class TransactionSerializer(serializers.ModelSerializer):
     category_detail = serializers.SerializerMethodField()
+    has_receipt = serializers.SerializerMethodField()
     amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
     title = serializers.CharField(max_length=150, required=False, allow_blank=True)
     tax_amount = serializers.DecimalField(
@@ -105,12 +106,14 @@ class TransactionSerializer(serializers.ModelSerializer):
             "nfce_url",
             "receipt_hash",
             "pix_e2e_id",
+            "has_receipt",
             "tax_amount",
             "created_at",
             "updated_at",
         )
         read_only_fields = (
             "id",
+            "has_receipt",
             "created_at",
             "updated_at",
         )
@@ -365,6 +368,14 @@ class TransactionSerializer(serializers.ModelSerializer):
             "color": category.color,
             "type": category.type,
         }
+
+    def get_has_receipt(self, obj):
+        annotated = getattr(obj, "_has_receipt", None)
+        if annotated is not None:
+            return bool(annotated)
+        if "receipt_thumbnail" in obj.get_deferred_fields():
+            return False
+        return bool(obj.receipt_thumbnail)
 
 
 class NfceExtractSerializer(serializers.Serializer):
