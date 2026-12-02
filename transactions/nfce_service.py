@@ -828,12 +828,75 @@ def extract_nfce_from_url(url: str) -> dict[str, Any]:
     return parsed
 
 
+def _get_ai_keys() -> dict[str, str]:
+    return {
+        "gemini": (getattr(settings, "GEMINI_API_KEY", "") or "").strip(),
+        "openai": (getattr(settings, "OPENAI_API_KEY", "") or "").strip(),
+        "lovable": (getattr(settings, "LOVABLE_API_KEY", "") or "").strip(),
+    }
+
+
 def _has_ai_credentials() -> bool:
-    return bool(
-        getattr(settings, "GEMINI_API_KEY", "")
-        or getattr(settings, "OPENAI_API_KEY", "")
-        or getattr(settings, "LOVABLE_API_KEY", "")
-    )
+    keys = _get_ai_keys()
+    return any(keys.values())
+
+
+def _resolve_provider_order() -> list[str]:
+    keys = _get_ai_keys()
+    preferred = (
+        getattr(settings, "NFCE_AI_PROVIDER", "")
+        or getattr(settings, "AI_PROVIDER", "")
+        or ""
+    ).strip().lower()
+
+    default_order = ["gemini", "openai", "lovable"]
+    if preferred in default_order:
+        ordered = [preferred] + [p for p in default_order if p != preferred]
+    else:
+        ordered = default_order
+    return [p for p in ordered if keys.get(p)]
+
+
+def _resolve_vision_model(provider: str) -> str:
+    explicit_nfce_model = (getattr(settings, "NFCE_VISION_MODEL", "") or "").strip()
+    if explicit_nfce_model:
+        return explicit_nfce_model
+
+    configured = (getattr(settings, "AI_MODEL", "") or "").strip()
+    lowered = configured.lower()
+
+    if provider == "gemini":
+        if configured and "gemini" in lowered:
+            return configured
+        return "gemini-2.5-flash"
+
+    if provider == "openai":
+        if configured and not any(x in lowered for x in ("gemini", "llama", "qwen", "mistral", "ollama")):
+            return configured.split("/", 1)[-1] if configured.startswith("openai/") else configured
+        return "gpt-4o-mini"
+
+    if provider == "lovable":
+        if configured and not any(x in lowered for x in ("llama", "qwen", "mistral", "ollama")):
+            return configured
+        return "openai/gpt-5.5"
+
+    return configured
+
+
+def _extract_provider_error_detail(resp: requests.Response) -> str:
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                return str(err["message"]).strip()[:160]
+            if isinstance(err, str) and err.strip():
+                return err.strip()[:160]
+            if isinstance(payload.get("message"), str):
+                return payload["message"].strip()[:160]
+    except Exception:
+        pass
+    return ""
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -894,37 +957,55 @@ def extract_nfce_with_ai(
 
     raw_json_str: str | None = None
 
-    lovable_key = getattr(settings, "LOVABLE_API_KEY", "")
-    openai_key = getattr(settings, "OPENAI_API_KEY", "")
-    gemini_key = getattr(settings, "GEMINI_API_KEY", "")
-    preferred = getattr(settings, "AI_PROVIDER", "ollama")
+    keys = _get_ai_keys()
+    providers = _resolve_provider_order()
 
-    if (preferred == "gemini" and gemini_key) or (gemini_key and not lovable_key and not openai_key):
-        raw_json_str = _call_gemini_vision(gemini_key, prompt, image_bytes, mime_type)
-    elif lovable_key:
-        raw_json_str = _call_openai_compatible(
-            base_url="https://ai.gateway.lovable.dev/v1/chat/completions",
-            headers={"Authorization": f"Bearer {lovable_key}", "Lovable-API-Key": lovable_key},
-            model=getattr(settings, "AI_MODEL", "") or "openai/gpt-5.5",
-            prompt=prompt,
-            image_bytes=image_bytes,
-            mime_type=mime_type,
-        )
-    elif openai_key:
-        raw_json_str = _call_openai_compatible(
-            base_url="https://api.openai.com/v1/chat/completions",
-            headers={"Authorization": f"Bearer {openai_key}"},
-            model=getattr(settings, "AI_MODEL", "") or "gpt-4o-mini",
-            prompt=prompt,
-            image_bytes=image_bytes,
-            mime_type=mime_type,
-        )
-    elif text:
-        return parse_nfce_text(text)
-    else:
+    if not providers:
+        if text:
+            return parse_nfce_text(text)
         raise NfceExtractionError(
             "Nenhum provedor multimodal de IA configurado no backend (GEMINI_API_KEY, OPENAI_API_KEY ou LOVABLE_API_KEY)."
         )
+
+    provider_errors: list[str] = []
+    for provider in providers:
+        try:
+            if provider == "gemini":
+                raw_json_str = _call_gemini_vision(keys["gemini"], prompt, image_bytes, mime_type)
+            elif provider == "lovable":
+                raw_json_str = _call_openai_compatible(
+                    base_url="https://ai.gateway.lovable.dev/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {keys['lovable']}",
+                        "Lovable-API-Key": keys["lovable"],
+                    },
+                    model=_resolve_vision_model("lovable"),
+                    prompt=prompt,
+                    image_bytes=image_bytes,
+                    mime_type=mime_type,
+                )
+            elif provider == "openai":
+                raw_json_str = _call_openai_compatible(
+                    base_url="https://api.openai.com/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {keys['openai']}"},
+                    model=_resolve_vision_model("openai"),
+                    prompt=prompt,
+                    image_bytes=image_bytes,
+                    mime_type=mime_type,
+                )
+            if raw_json_str:
+                break
+        except NfceExtractionError as exc:
+            provider_errors.append(str(exc))
+            raw_json_str = None
+        except requests.RequestException as exc:
+            provider_errors.append(f"{provider}: falha de comunicação ({exc}).")
+            raw_json_str = None
+
+    if not raw_json_str:
+        if text:
+            return parse_nfce_text(text)
+        raise NfceExtractionError(provider_errors[0] if provider_errors else "Falha ao chamar provedor de IA.")
 
     try:
         parsed = json.loads(_strip_json_fences(raw_json_str or ""))
@@ -966,7 +1047,9 @@ def _call_openai_compatible(
         timeout=30,
     )
     if resp.status_code >= 400:
-        raise NfceExtractionError(f"Provedor de IA retornou erro ({resp.status_code}).")
+        detail = _extract_provider_error_detail(resp)
+        suffix = f": {detail}" if detail else ""
+        raise NfceExtractionError(f"Provedor de IA retornou erro ({resp.status_code}){suffix}.")
     data = resp.json()
     return data["choices"][0]["message"]["content"]
 
@@ -977,7 +1060,7 @@ def _call_gemini_vision(
     image_bytes: bytes | None,
     mime_type: str,
 ) -> str:
-    model = getattr(settings, "AI_MODEL", "") or "gemini-2.5-flash"
+    model = _resolve_vision_model("gemini")
     parts: list[dict[str, Any]] = [{"text": prompt}]
     if image_bytes:
         parts.append(
@@ -997,7 +1080,9 @@ def _call_gemini_vision(
         timeout=30,
     )
     if resp.status_code >= 400:
-        raise NfceExtractionError(f"Gemini retornou erro ({resp.status_code}).")
+        detail = _extract_provider_error_detail(resp)
+        suffix = f": {detail}" if detail else ""
+        raise NfceExtractionError(f"Gemini retornou erro ({resp.status_code}){suffix}.")
     data = resp.json()
     return data["candidates"][0]["content"]["parts"][0]["text"]
 

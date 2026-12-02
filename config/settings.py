@@ -342,12 +342,14 @@ LOGGING = {
 # AI Configuration
 # ---------------------------------------------------------------------------
 
-AI_PROVIDER = os.getenv("AI_PROVIDER", "ollama")
-AI_MODEL = os.getenv("AI_MODEL", "")
-AUTHENTICATION_API_KEY = os.getenv("AUTHENTICATION_API_KEY", "")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-LOVABLE_API_KEY = os.getenv("LOVABLE_API_KEY", "")
+AI_PROVIDER = (os.getenv("AI_PROVIDER", "ollama") or "ollama").strip().lower()
+AI_MODEL = (os.getenv("AI_MODEL", "") or "").strip()
+NFCE_AI_PROVIDER = (os.getenv("NFCE_AI_PROVIDER", "") or "").strip().lower()
+NFCE_VISION_MODEL = (os.getenv("NFCE_VISION_MODEL", "") or "").strip()
+AUTHENTICATION_API_KEY = (os.getenv("AUTHENTICATION_API_KEY", "") or "").strip()
+GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY", "") or "").strip()
+LOVABLE_API_KEY = (os.getenv("LOVABLE_API_KEY", "") or "").strip()
 
 # ---------------------------------------------------------------------------
 # HTTPS / Security (production only)

@@ -14,6 +14,7 @@ from transactions.nfce_service import (
     NfceExtractionError,
     extract_chave_acesso,
     extract_nfce_from_url,
+    extract_nfce_with_ai,
     parse_nfce_html,
     parse_nfce_xml,
 )
@@ -666,3 +667,100 @@ class NfceApiTests(TestCase):
         self.assertFalse(res.data["saved"])
         self.assertTrue(res.data["already_imported"])
         self.assertIsNone(res.data["transaction"])
+
+    @override_settings(
+        AI_PROVIDER="ollama",
+        AI_MODEL="llama3.2",
+        NFCE_AI_PROVIDER="",
+        NFCE_VISION_MODEL="",
+        GEMINI_API_KEY="AIzaTestPrimaryKey",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_extract_receipt_uses_gemini_when_ai_provider_is_ollama_and_model_incompatible(
+        self, mock_post
+    ):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": '{"emitente_nome":"PADARIA CENTRAL","valor_total":25.50,"data_emissao":"2026-12-01"}'
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = mock_resp
+
+        result = extract_nfce_with_ai(image_bytes=b"fake-jpeg-bytes", mime_type="image/jpeg")
+
+        self.assertEqual(result["emitente_nome"], "PADARIA CENTRAL")
+        self.assertEqual(result["valor_total"], "25.50")
+        called_url = mock_post.call_args.args[0]
+        self.assertIn("gemini-2.5-flash:generateContent", called_url)
+        self.assertIn("key=AIzaTestPrimaryKey", called_url)
+
+    @override_settings(
+        AI_PROVIDER="ollama",
+        NFCE_AI_PROVIDER="",
+        NFCE_VISION_MODEL="",
+        GEMINI_API_KEY="bad-gemini",
+        OPENAI_API_KEY="sk-openai-valid",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_extract_receipt_falls_back_from_gemini_error_to_openai(self, mock_post):
+        gemini_err = MagicMock()
+        gemini_err.status_code = 400
+        gemini_err.json.return_value = {"error": {"message": "API key not valid"}}
+        gemini_err.text = '{"error": {"message": "API key not valid"}}'
+
+        openai_ok = MagicMock()
+        openai_ok.status_code = 200
+        openai_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"emitente_nome":"MERCADO FALLBACK","valor_total":42.10,"data_emissao":"2026-12-01"}'
+                    }
+                }
+            ]
+        }
+        mock_post.side_effect = [gemini_err, openai_ok]
+
+        result = extract_nfce_with_ai(image_bytes=b"fake-jpeg-bytes", mime_type="image/jpeg")
+
+        self.assertEqual(result["emitente_nome"], "MERCADO FALLBACK")
+        self.assertEqual(mock_post.call_count, 2)
+
+    @override_settings(
+        AI_PROVIDER="gemini",
+        NFCE_AI_PROVIDER="",
+        NFCE_VISION_MODEL="",
+        GEMINI_API_KEY="bad-gemini",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_import_receipt_endpoint_returns_detailed_provider_error(self, mock_post):
+        gemini_err = MagicMock()
+        gemini_err.status_code = 400
+        gemini_err.json.return_value = {"error": {"message": "API key not valid"}}
+        gemini_err.text = '{"error": {"message": "API key not valid"}}'
+        mock_post.return_value = gemini_err
+
+        res = self.client.post(
+            self.import_receipt_url,
+            {"image_base64": "data:image/jpeg;base64,aGVsbG8=", "auto_save": True},
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
+        self.assertIn("Gemini retornou erro (400): API key not valid", res.data["detail"])
+
