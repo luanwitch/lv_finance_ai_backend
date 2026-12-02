@@ -5,7 +5,7 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from .categories import CATEGORY_MAP, CATEGORY_SLUGS
-from .models import Account, RecurringTransaction, Transaction, compute_tributo_total
+from .models import Account, Budget, RecurringTransaction, Transaction, compute_tributo_total
 from .nfce_service import (
     extract_chave_acesso,
     normalize_cnpj,
@@ -609,7 +609,7 @@ class ImportReceiptSerializer(NfceExtractSerializer):
 class VoiceParseSerializer(serializers.Serializer):
     audio_base64 = serializers.CharField(required=False, allow_blank=True)
     mime_type = serializers.CharField(max_length=80, required=False, default="audio/webm")
-    text = serializers.CharField(max_length=1000, required=False, allow_blank=True)
+    text = serializers.CharField(max_length=2000, required=False, allow_blank=True)
 
     def validate(self, attrs):
         audio_b64 = (attrs.get("audio_base64") or "").strip()
@@ -784,3 +784,44 @@ class ReconcileCommitSerializer(serializers.Serializer):
         required=False,
         default=list,
     )
+
+
+class BudgetSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Budget
+        fields = (
+            "id",
+            "user",
+            "category",
+            "monthly_limit",
+            "is_active",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = ("id", "user", "created_at", "updated_at")
+
+    def validate_category(self, value: str) -> str:
+        clean = (value or "").strip().lower()
+        if clean not in CATEGORY_SLUGS or clean == "salario":
+            raise serializers.ValidationError("Categoria inválida para orçamento de despesas.")
+        return clean
+
+    def validate_monthly_limit(self, value):
+        if value is None or Decimal(str(value)) <= Decimal("0.00"):
+            raise serializers.ValidationError("O limite mensal deve ser maior que zero.")
+        return value
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        category = attrs.get("category") or (self.instance.category if self.instance else None)
+        if user and user.is_authenticated and category:
+            qs = Budget.objects.filter(user=user, category=category)
+            if self.instance is not None:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError(
+                    {"category": ["Já existe um orçamento cadastrado para essa categoria."]}
+                )
+        return attrs
+

@@ -418,3 +418,34 @@ class Transaction(models.Model):
     @property
     def is_expense(self):
         return self.type == self.TYPE_EXPENSE
+
+
+class Budget(models.Model):
+    """Limite mensal de gastos definido pelo usuário por categoria."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="budgets",
+    )
+    category = models.CharField(max_length=60)
+    monthly_limit = models.DecimalField(max_digits=12, decimal_places=2)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["category", "id"]
+        indexes = [
+            models.Index(fields=["user"]),
+            models.Index(fields=["user", "category"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "category"],
+                name="unique_user_budget_category",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.category}: {self.monthly_limit} ({'ativo' if self.is_active else 'pausado'})"

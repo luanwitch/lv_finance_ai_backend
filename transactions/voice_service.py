@@ -42,25 +42,30 @@ def _build_voice_prompt(today_iso: str, extra_text: str = "") -> str:
     categories_desc = ", ".join(
         f"{slug} ({meta[2]})" for slug, meta in CATEGORY_MAP.items()
     )
-    prompt = f"""Analise o áudio (ou texto) em português brasileiro contendo um comando de lançamento financeiro pessoal e responda EXCLUSIVAMENTE com um JSON válido (sem markdown):
+    prompt = f"""Analise o áudio (ou texto) em português brasileiro contendo um ou mais lançamentos financeiros pessoais e responda EXCLUSIVAMENTE com um JSON válido (sem markdown):
 {{
-  "type": "expense" | "income",
-  "amount": number,
-  "description": string,
-  "category": "salario|alimentacao|transporte|moradia|saude|educacao|lazer|investimentos|outros",
-  "date": "YYYY-MM-DD",
-  "payment_method": string,
   "transcript": string,
-  "confidence": "high" | "low"
+  "transactions": [
+    {{
+      "type": "expense" | "income",
+      "amount": number,
+      "description": string,
+      "category": "salario|alimentacao|transporte|moradia|saude|educacao|lazer|investimentos|outros",
+      "date": "YYYY-MM-DD",
+      "payment_method": string,
+      "confidence": "high" | "low"
+    }}
+  ]
 }}
 
 Regras obrigatórias:
+- Se o usuário mencionar mais de um gasto ou receita na mesma frase (ex.: "Gastei 35 no almoço no PIX e recebi 150 de manutenção"), separe CADA item em um objeto próprio dentro de "transactions". Se houver apenas um lançamento, retorne um array com 1 item.
 - Data atual de referência: {today_iso}. Se o usuário disser "hoje", use {today_iso}; se disser "ontem", subtraia 1 dia; se não citar data, use {today_iso}.
 - Categorias válidas: {categories_desc}. Nunca use "salario" para despesas.
 - "payment_method" deve ser uma forma de pagamento clara (ex.: "Pix", "Cartão de Crédito", "Cartão de Débito", "Dinheiro", "Boleto", "Transferência") ou "" se não mencionada.
 - "description" deve ser curta, clara e capitalizada (ex.: "Almoço restaurante", "Uber aeroporto", "Freela design").
-- "transcript" deve trazer a transcrição fiel do que foi falado/informado.
-- Se não houver valor numérico claro ou o áudio estiver inaudível/vazio, defina "amount": 0 e "confidence": "low"."""
+- "transcript" deve trazer a transcrição fiel completa do que foi falado/informado.
+- Se não houver valor numérico claro ou o áudio estiver inaudível/vazio, retorne 1 item com "amount": 0 e "confidence": "low"."""
     if extra_text:
         prompt += f"\n\nTexto informado:\n{extra_text}"
     return prompt
@@ -117,7 +122,11 @@ def _normalize_payment_method(raw_pm: str) -> str:
     return cleaned[:80]
 
 
-def normalize_voice_payload(raw: dict[str, Any]) -> dict[str, Any]:
+def _normalize_single_voice_entry(
+    raw: dict[str, Any],
+    *,
+    root_transcript: str = "",
+) -> dict[str, Any]:
     raw_type = str(raw.get("type") or "expense").strip().lower()
     tx_type = "income" if raw_type in ("income", "receita", "entrada") else "expense"
 
@@ -125,8 +134,8 @@ def normalize_voice_payload(raw: dict[str, Any]) -> dict[str, Any]:
     if amount_dec < Decimal("0.00"):
         amount_dec = Decimal("0.00")
 
-    description = str(raw.get("description") or "").strip()[:150]
-    transcript = str(raw.get("transcript") or description).strip()[:500]
+    description = str(raw.get("description") or raw.get("title") or "").strip()[:150]
+    transcript = str(raw.get("transcript") or root_transcript or description).strip()[:500]
     if not description and transcript:
         description = transcript[:150]
 
@@ -135,7 +144,9 @@ def normalize_voice_payload(raw: dict[str, Any]) -> dict[str, Any]:
     date_str = parsed_date or today_iso
 
     category = _normalize_category(str(raw.get("category") or ""), tx_type, description)
-    payment_method = _normalize_payment_method(str(raw.get("payment_method") or ""))
+    payment_method = _normalize_payment_method(
+        str(raw.get("payment_method") or raw.get("forma_pagamento") or "")
+    )
 
     raw_conf = str(raw.get("confidence") or "").strip().lower()
     if raw_conf == "low" or amount_dec <= Decimal("0.00") or not description:
@@ -152,6 +163,50 @@ def normalize_voice_payload(raw: dict[str, Any]) -> dict[str, Any]:
         "payment_method": payment_method,
         "transcript": transcript,
         "confidence": confidence,
+    }
+
+
+def normalize_voice_payload(raw: dict[str, Any] | list[Any]) -> dict[str, Any]:
+    if isinstance(raw, list):
+        raw = {"transactions": raw}
+
+    root_transcript = str(raw.get("transcript") or "").strip()[:500]
+    raw_list = raw.get("transactions")
+    if isinstance(raw_list, list) and len(raw_list) > 0:
+        dict_items = [item for item in raw_list if isinstance(item, dict)]
+    else:
+        dict_items = [raw]
+
+    if not dict_items:
+        dict_items = [{}]
+
+    normalized_items = [
+        _normalize_single_voice_entry(item, root_transcript=root_transcript)
+        for item in dict_items
+    ]
+    positive_items = [
+        item for item in normalized_items if parse_br_decimal(item["amount"]) > Decimal("0.00")
+    ]
+    if positive_items:
+        normalized_items = positive_items
+
+    primary = normalized_items[0]
+    effective_transcript = root_transcript or primary["transcript"]
+    overall_confidence = (
+        "high" if any(item["confidence"] == "high" for item in normalized_items) else "low"
+    )
+
+    return {
+        "type": primary["type"],
+        "amount": primary["amount"],
+        "description": primary["description"],
+        "category": primary["category"],
+        "date": primary["date"],
+        "payment_method": primary["payment_method"],
+        "transcript": effective_transcript,
+        "confidence": overall_confidence,
+        "count": len(normalized_items),
+        "transactions": normalized_items,
     }
 
 
@@ -365,7 +420,7 @@ def extract_transaction_from_voice(
     except json.JSONDecodeError as exc:
         raise VoiceExtractionError("A IA retornou um formato inválido ao interpretar o áudio.") from exc
 
-    if not isinstance(parsed, dict):
+    if not isinstance(parsed, (dict, list)):
         raise VoiceExtractionError("A IA retornou estrutura inesperada para o lançamento.")
 
     return normalize_voice_payload(parsed)

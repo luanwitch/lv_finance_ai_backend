@@ -21,7 +21,7 @@ from gamification.services import (
     handle_event,
 )
 
-from .models import Account, RecurringTransaction, Transaction
+from .models import Account, Budget, RecurringTransaction, Transaction
 from .nfce_service import (
     NfceExtractionError,
     NfceRateLimitError,
@@ -44,8 +44,14 @@ from .phase3_service import (
     parse_statement_file,
     reconcile_statement_entries,
 )
+from .phase4_service import (
+    evaluate_budget_alert_for_transaction,
+    get_weekly_summary_for_user,
+    resolve_reference_date,
+)
 from .serializers import (
     AccountSerializer,
+    BudgetSerializer,
     ImportReceiptSerializer,
     MaterializeRecurringSerializer,
     NfceExtractSerializer,
@@ -397,6 +403,18 @@ class TransactionViewSet(viewsets.ModelViewSet):
             self.request.user,
             instance,
         )
+        return instance
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        instance = self.perform_create(serializer)
+        data = dict(self.get_serializer(instance).data)
+        budget_alert = evaluate_budget_alert_for_transaction(request.user, instance)
+        if budget_alert is not None:
+            data["budget_alert"] = budget_alert
+        headers = self.get_success_headers(data)
+        return Response(data, status=status.HTTP_201_CREATED, headers=headers)
 
     def perform_destroy(self, instance):
         scope = (self.request.query_params.get("scope") or "").strip().lower()
@@ -482,6 +500,14 @@ class TransactionViewSet(viewsets.ModelViewSet):
             "total_liquidity_with_limit": total_liquidity_with_limit,
             "transactions": agg["total_count"] or 0,
         })
+
+    @action(detail=False, methods=["get"], url_path="weekly-summary")
+    def weekly_summary(self, request):
+        """GET /api/transactions/transactions/weekly-summary/?date=YYYY-MM-DD|month=YYYY-MM"""
+        date_param = (request.query_params.get("date") or "").strip()
+        month_param = (request.query_params.get("month") or "").strip()
+        ref_date = resolve_reference_date(date_param=date_param, month_param=month_param)
+        return Response(get_weekly_summary_for_user(request.user, reference_date=ref_date))
 
     @action(detail=True, methods=["get"], url_path="receipt")
     def receipt(self, request, pk=None):
@@ -645,10 +671,11 @@ class NfceImportAPIView(APIView):
                 )
 
         handle_event(EVENT_TRANSACTION_CREATED, request.user, instance)
-        return Response(
-            TransactionSerializer(instance, context={"request": request}).data,
-            status=status.HTTP_201_CREATED,
-        )
+        data = dict(TransactionSerializer(instance, context={"request": request}).data)
+        budget_alert = evaluate_budget_alert_for_transaction(request.user, instance)
+        if budget_alert is not None:
+            data["budget_alert"] = budget_alert
+        return Response(data, status=status.HTTP_201_CREATED)
 
 
 class ImportReceiptAPIView(APIView):
@@ -904,6 +931,7 @@ class ImportReceiptAPIView(APIView):
             )
 
         handle_event(EVENT_TRANSACTION_CREATED, request.user, instance)
+        budget_alert = evaluate_budget_alert_for_transaction(request.user, instance)
 
         return Response(
             {
@@ -915,6 +943,7 @@ class ImportReceiptAPIView(APIView):
                 "suggested_account_name": matched_acc.name if matched_acc else None,
                 "suggested_account_reason": match_reason or None,
                 "created_installments_count": len(created_series),
+                "budget_alert": budget_alert,
                 "extracted": extracted,
                 "transaction": TransactionSerializer(
                     instance,
@@ -1166,3 +1195,17 @@ class ReconcileStatementCommitAPIView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+class BudgetViewSet(viewsets.ModelViewSet):
+    """CRUD de limites mensais de orçamento por categoria."""
+
+    serializer_class = BudgetSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Budget.objects.filter(user=self.request.user)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+

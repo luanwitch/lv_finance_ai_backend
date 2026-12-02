@@ -46,6 +46,7 @@ urlpatterns = [
     path("health/", health_check),
     path("api/auth/", include("accounts.urls")),
     path("api/transactions/", include("transactions.urls")),
+    path("api/budgets/", include("transactions.budget_urls")),
     path("api/categories/", include("categories.urls")),
     path("api/goals/", include("goals.urls")),
     path("api/gamification/", include("gamification.urls")),

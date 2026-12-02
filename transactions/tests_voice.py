@@ -193,3 +193,182 @@ class VoiceAndAgentToolsTests(TestCase):
         self.assertEqual(res.data["payment_method"], "Pix")
         self.assertIn("api.groq.com/openai/v1/audio/transcriptions", mock_post.call_args_list[1].args[0])
 
+    @override_settings(GEMINI_API_KEY="AIzaVoiceTestKey", OPENAI_API_KEY="")
+    @patch("transactions.voice_service.requests.post")
+    def test_parse_voice_multi_entry_command_returns_transactions_array_and_compat_fields(
+        self, mock_post
+    ):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"transcript":"Gastei 35 no almoço no PIX e recebi 150 de manutenção",'
+                                    '"transactions":['
+                                    '{"type":"expense","amount":35,"description":"Almoço",'
+                                    '"category":"alimentacao","date":"2026-12-02","payment_method":"Pix","confidence":"high"},'
+                                    '{"type":"income","amount":150,"description":"Manutenção",'
+                                    '"category":"outros","date":"2026-12-02","payment_method":"Pix","confidence":"high"}'
+                                    ']}'
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = mock_resp
+
+        res = self.client.post(
+            self.voice_url,
+            {"text": "Gastei 35 no almoço no PIX e recebi 150 de manutenção"},
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["count"], 2)
+        self.assertEqual(len(res.data["transactions"]), 2)
+        self.assertEqual(res.data["transactions"][0]["type"], "expense")
+        self.assertEqual(res.data["transactions"][0]["amount"], "35.00")
+        self.assertEqual(res.data["transactions"][0]["category"], "alimentacao")
+        self.assertEqual(res.data["transactions"][1]["type"], "income")
+        self.assertEqual(res.data["transactions"][1]["amount"], "150.00")
+        # Campos legados preservados com base no primeiro item
+        self.assertEqual(res.data["type"], "expense")
+        self.assertEqual(res.data["amount"], "35.00")
+        self.assertEqual(res.data["confidence"], "high")
+
+    def test_budget_crud_and_80_100_percent_alerts_on_expense_creation(self):
+        b_res = self.client.post(
+            "/api/budgets/",
+            {"category": "alimentacao", "monthly_limit": "500.00", "is_active": True},
+            format="json",
+        )
+        self.assertEqual(b_res.status_code, status.HTTP_201_CREATED)
+
+        # 50% -> sem alerta
+        r_ok = self.client.post(
+            "/api/transactions/transactions/",
+            {
+                "title": "Mercado 1",
+                "amount": "250.00",
+                "category": "alimentacao",
+                "type": "expense",
+                "date": "2026-12-02",
+                "description": "Compra",
+            },
+            format="json",
+        )
+        self.assertEqual(r_ok.status_code, status.HTTP_201_CREATED)
+        self.assertNotIn("budget_alert", r_ok.data)
+
+        # +170 = 420 / 500 (84%) -> warning_80
+        r_80 = self.client.post(
+            "/api/transactions/transactions/",
+            {
+                "title": "Mercado 2",
+                "amount": "170.00",
+                "category": "alimentacao",
+                "type": "expense",
+                "date": "2026-12-02",
+                "description": "Compra",
+            },
+            format="json",
+        )
+        self.assertEqual(r_80.status_code, status.HTTP_201_CREATED)
+        self.assertIsNotNone(r_80.data.get("budget_alert"))
+        self.assertEqual(r_80.data["budget_alert"]["level"], "warning_80")
+        self.assertGreaterEqual(r_80.data["budget_alert"]["percentage"], 80.0)
+
+        # +100 via import NFC-e = 520 / 500 (104%) -> exceeded_100
+        r_100 = self.client.post(
+            "/api/transactions/nfce/import/",
+            {
+                "title": "Restaurante",
+                "emitente_nome": "Restaurante Sabor",
+                "valor_total": "100.00",
+                "tributo_federal": "5.00",
+                "tributo_estadual": "10.00",
+                "tributo_municipal": "0.00",
+                "tributo_total": "15.00",
+                "category": "alimentacao",
+                "type": "expense",
+                "date": "2026-12-02",
+            },
+            format="json",
+        )
+        self.assertEqual(r_100.status_code, status.HTTP_201_CREATED)
+        self.assertIsNotNone(r_100.data.get("budget_alert"))
+        self.assertEqual(r_100.data["budget_alert"]["level"], "exceeded_100")
+        self.assertEqual(r_100.data["budget_alert"]["spent"], "520.00")
+
+        # Receita não dispara alerta nem soma no orçamento
+        r_inc = self.client.post(
+            "/api/transactions/transactions/",
+            {
+                "title": "Reembolso almoço",
+                "amount": "200.00",
+                "category": "alimentacao",
+                "type": "income",
+                "date": "2026-12-02",
+                "description": "Reembolso",
+            },
+            format="json",
+        )
+        self.assertEqual(r_inc.status_code, status.HTTP_201_CREATED)
+        self.assertNotIn("budget_alert", r_inc.data)
+
+    def test_weekly_summary_compares_current_week_and_top_variation_category(self):
+        # Semana atual (ref=2026-12-02 -> 2026-11-26..2026-12-02)
+        Transaction.objects.create(
+            user=self.user,
+            title="Almoços semana",
+            amount=Decimal("260.00"),
+            category="alimentacao",
+            type=Transaction.TYPE_EXPENSE,
+            date=date(2026, 12, 1),
+        )
+        Transaction.objects.create(
+            user=self.user,
+            title="Uber semana",
+            amount=Decimal("40.00"),
+            category="transporte",
+            type=Transaction.TYPE_EXPENSE,
+            date=date(2026, 12, 2),
+        )
+        # Semana anterior 1 (2026-11-19..2026-11-25)
+        Transaction.objects.create(
+            user=self.user,
+            title="Almoço w1",
+            amount=Decimal("100.00"),
+            category="alimentacao",
+            type=Transaction.TYPE_EXPENSE,
+            date=date(2026, 11, 22),
+        )
+        # Semana anterior 2 (2026-11-12..2026-11-18)
+        Transaction.objects.create(
+            user=self.user,
+            title="Almoço w2",
+            amount=Decimal("140.00"),
+            category="alimentacao",
+            type=Transaction.TYPE_EXPENSE,
+            date=date(2026, 11, 15),
+        )
+
+        res = self.client.get("/api/transactions/transactions/weekly-summary/?date=2026-12-02")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["current_week"]["expense"], "300.00")
+        self.assertEqual(res.data["previous_weeks_count"], 2)
+        self.assertEqual(res.data["previous_weeks_avg_expense"], "120.00")
+        self.assertEqual(res.data["delta_expense"], "180.00")
+        self.assertEqual(res.data["direction"], "up")
+        top_cat = res.data["top_variation_category"]
+        self.assertIsNotNone(top_cat)
+        self.assertEqual(top_cat["category"], "alimentacao")
+        self.assertEqual(top_cat["delta_expense"], "140.00")
+
+
