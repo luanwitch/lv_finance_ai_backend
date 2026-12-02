@@ -1267,6 +1267,101 @@ class NfceApiTests(TestCase):
         self.assertTrue(res_forced.data["saved"])
         self.assertEqual(Transaction.objects.filter(user=self.user).count(), 2)
 
+    @override_settings(
+        AI_PROVIDER="groq",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_test_groq_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+        LOVABLE_API_KEY="",
+    )
+    @patch("transactions.nfce_service.requests.post")
+    def test_pix_print_with_null_emitente_cnpj_and_negative_amount_debits_balance_as_expense(
+        self, mock_post
+    ):
+        Transaction.objects.create(
+            user=self.user,
+            title="Salário",
+            amount=Decimal("500.00"),
+            type=Transaction.TYPE_INCOME,
+            category="salario",
+            date=date(2026, 12, 1),
+        )
+
+        groq_ok = MagicMock()
+        groq_ok.status_code = 200
+        groq_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"emitente_nome":"MARIA PIX","emitente_cnpj":null,'
+                            '"valor_total":-125.50,"tributo_federal":null,"tributo_total":0,'
+                            '"data_emissao":"2026-12-01","forma_pagamento":"Pix","confidence":"high"}'
+                        )
+                    }
+                }
+            ]
+        }
+        mock_post.return_value = groq_ok
+
+        res = self.client.post(
+            self.import_receipt_url,
+            {
+                "image": SimpleUploadedFile("pix.png", b"\x89PNG\r\n\x1a\n" + b"pix-null-cnpj", content_type="image/png"),
+                "auto_save": "true",
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res.data["saved"])
+        self.assertEqual(res.data["transaction"]["type"], Transaction.TYPE_EXPENSE)
+        self.assertEqual(res.data["transaction"]["amount"], "125.50")
+        self.assertEqual(res.data["transaction"]["emitente_cnpj"], "")
+
+        summary_res = self.client.get("/api/transactions/transactions/summary/")
+        self.assertEqual(summary_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(summary_res.data["income"], Decimal("500.00"))
+        self.assertEqual(summary_res.data["expense"], Decimal("125.50"))
+        self.assertEqual(summary_res.data["balance"], Decimal("374.50"))
+
+    def test_nfce_import_accepts_null_emitente_cnpj_and_debits_summary(self):
+        Transaction.objects.create(
+            user=self.user,
+            title="Saldo inicial",
+            amount=Decimal("200.00"),
+            type=Transaction.TYPE_INCOME,
+            category="outros",
+            date=date(2026, 12, 1),
+        )
+
+        res = self.client.post(
+            self.import_url,
+            {
+                "valor_total": "40.00",
+                "tributo_federal": "0.00",
+                "tributo_estadual": "0.00",
+                "tributo_municipal": "0.00",
+                "tributo_total": "0.00",
+                "emitente_nome": "PIX SEM CNPJ",
+                "emitente_cnpj": None,
+                "date": "2026-12-01",
+                "forma_pagamento": None,
+                "nfce_url": None,
+                "category": "outros",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data["type"], Transaction.TYPE_EXPENSE)
+        self.assertEqual(res.data["emitente_cnpj"], "")
+        self.assertEqual(res.data["amount"], "40.00")
+
+        summary_res = self.client.get("/api/transactions/transactions/summary/")
+        self.assertEqual(summary_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(summary_res.data["balance"], Decimal("160.00"))
+
 
 
 

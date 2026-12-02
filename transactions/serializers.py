@@ -32,6 +32,27 @@ class TransactionSerializer(serializers.ModelSerializer):
     amount = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
     title = serializers.CharField(max_length=150, required=False, allow_blank=True)
     data_emissao = FlexibleDateTimeField(required=False, allow_null=True)
+    emitente_cnpj = serializers.CharField(
+        max_length=20,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        default="",
+    )
+    forma_pagamento = serializers.CharField(
+        max_length=80,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        default="",
+    )
+    nfce_url = serializers.URLField(
+        max_length=500,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        default="",
+    )
     chave_acesso = serializers.CharField(
         max_length=60,
         required=False,
@@ -121,6 +142,12 @@ class TransactionSerializer(serializers.ModelSerializer):
 
     def validate_emitente_cnpj(self, value):
         return normalize_cnpj(value)
+
+    def validate_forma_pagamento(self, value):
+        return str(value or "").strip()[:80]
+
+    def validate_nfce_url(self, value):
+        return str(value or "").strip()[:500]
 
     def validate_chave_acesso(self, value):
         if value is None:

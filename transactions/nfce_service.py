@@ -1446,7 +1446,7 @@ def normalize_ai_nfce_dict(
     source: str = "ai",
 ) -> dict[str, Any]:
     """Normaliza o dicionário retornado pela IA/OCR para o contrato canônico do backend."""
-    valor_total = parse_br_decimal(raw.get("valor_total"))
+    valor_total = abs(parse_br_decimal(raw.get("valor_total")))
     fed = parse_br_decimal(raw.get("tributo_federal"))
     est = parse_br_decimal(raw.get("tributo_estadual"))
     mun = parse_br_decimal(raw.get("tributo_municipal"))
