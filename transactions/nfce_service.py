@@ -1117,6 +1117,14 @@ def get_ai_diagnostics() -> dict[str, Any]:
 
 
 RETIRED_GEMINI_MODEL_TOKENS = ("gemini-1.0", "gemini-1.5", "gemini-pro", "gemini-2.0-flash-exp")
+RETIRED_GROQ_MODELS: frozenset[str] = frozenset(
+    {
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "llama3-70b-8192",
+        "llama3-8b-8192",
+    }
+)
 
 
 def _is_valid_gemini_model(model_name: str) -> bool:
@@ -1133,6 +1141,13 @@ GROQ_VISION_FALLBACK_MODELS: tuple[str, ...] = (
     "llama-3.2-90b-vision-preview",
     "llama-3.2-11b-vision-preview",
 )
+GROQ_TEXT_FALLBACK_MODELS: tuple[str, ...] = (
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+)
 OPENROUTER_VISION_FALLBACK_MODELS: tuple[str, ...] = (
     "openrouter/free",
     "google/gemma-4-31b-it:free",
@@ -1147,6 +1162,17 @@ _GROQ_LIVE_DISCOVERY_PRIORITY: tuple[str, ...] = (
     "vision",
     "llama-4-scout",
     "llama-4",
+)
+_GROQ_TEXT_LIVE_DISCOVERY_PRIORITY: tuple[str, ...] = (
+    "gpt-oss-120b",
+    "gpt-oss-20b",
+    "qwen3.8",
+    "qwen3.6",
+    "qwen3",
+    "llama-4-maverick",
+    "llama-4-scout",
+    "llama-4",
+    "llama",
 )
 
 
@@ -1240,6 +1266,49 @@ def _resolve_vision_model(provider: str) -> str:
     return candidates[0] if candidates else ""
 
 
+def _get_candidate_text_models(provider: str) -> list[str]:
+    if provider == "groq":
+        explicit_groq_text = (
+            getattr(settings, "GROQ_TEXT_MODEL", "")
+            or os.getenv("GROQ_TEXT_MODEL", "")
+            or os.getenv("GROQ_MODEL", "")
+            or ""
+        ).strip()
+        configured = (getattr(settings, "AI_MODEL", "") or os.getenv("AI_MODEL", "") or "").strip()
+        lowered = configured.lower()
+
+        candidates: list[str] = []
+
+        def _add(model_name: str) -> None:
+            cleaned = (model_name or "").strip()
+            if (
+                cleaned
+                and cleaned.lower() not in RETIRED_GROQ_MODELS
+                and cleaned not in candidates
+            ):
+                candidates.append(cleaned)
+
+        _add(explicit_groq_text)
+        if configured and any(
+            x in lowered
+            for x in ("gpt-oss", "qwen", "llama", "deepseek", "gemma", "mixtral", "kimi")
+        ):
+            _add(configured)
+        for fallback in GROQ_TEXT_FALLBACK_MODELS:
+            _add(fallback)
+        return candidates
+
+    return _get_candidate_vision_models(provider)
+
+
+def _format_provider_http_error(provider_label: str, status_code: int, detail: str) -> str:
+    clean_detail = (detail or "").strip()
+    if clean_detail:
+        ending = "" if clean_detail.endswith((".", "!", "?")) else "."
+        return f"{provider_label} retornou erro ({status_code}): {clean_detail}{ending}"
+    return f"{provider_label} retornou erro ({status_code})."
+
+
 def format_gemini_http_error(status_code: int, detail: str) -> str:
     lowered = (detail or "").lower()
     if status_code == 403 and any(
@@ -1251,8 +1320,7 @@ def format_gemini_http_error(status_code: int, detail: str) -> str:
             "(aistudio.google.com/apikey) sem faturamento restrito/organização bloqueada, "
             "ou configure GROQ_API_KEY / OPENROUTER_API_KEY como alternativa gratuita."
         )
-    suffix = f": {detail}" if detail else ""
-    return f"Gemini retornou erro ({status_code}){suffix}."
+    return _format_provider_http_error("Gemini", status_code, detail)
 
 
 def _sniff_image_mime(image_bytes: bytes, declared_mime: str = "") -> str:
@@ -1294,16 +1362,22 @@ def _prepare_receipt_image(image_bytes: bytes, mime_type: str) -> tuple[bytes, s
 
 
 def _extract_provider_error_detail(resp: requests.Response) -> str:
+    def _clean(raw_msg: str) -> str:
+        collapsed = re.sub(r"\s+", " ", (raw_msg or "").strip())
+        if len(collapsed) <= 240:
+            return collapsed
+        return collapsed[:237].rstrip(" .") + "..."
+
     try:
         payload = resp.json()
         if isinstance(payload, dict):
             err = payload.get("error")
             if isinstance(err, dict) and err.get("message"):
-                return str(err["message"]).strip()[:160]
+                return _clean(str(err["message"]))
             if isinstance(err, str) and err.strip():
-                return err.strip()[:160]
+                return _clean(err)
             if isinstance(payload.get("message"), str):
-                return payload["message"].strip()[:160]
+                return _clean(payload["message"])
     except Exception:
         pass
     return ""
@@ -1518,6 +1592,60 @@ def _discover_groq_vision_models(api_key: str, already_tried: set[str]) -> list[
     return filtered
 
 
+def _discover_groq_text_models(
+    api_key: str,
+    already_tried: set[str],
+    http_get: Any = None,
+) -> list[str]:
+    if not api_key:
+        return []
+    getter = http_get or requests.get
+    try:
+        resp = getter(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=10,
+        )
+        if resp.status_code >= 400:
+            return []
+        payload = resp.json()
+    except (requests.RequestException, ValueError):
+        return []
+
+    raw_items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(raw_items, list):
+        return []
+
+    filtered: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("id") or "").strip()
+        lowered = model_id.lower()
+        if (
+            not model_id
+            or model_id in already_tried
+            or lowered in RETIRED_GROQ_MODELS
+        ):
+            continue
+        if any(
+            skip in lowered
+            for skip in ("whisper", "tts", "guard", "embed", "safeguard", "orpheus", "prompt-guard")
+        ):
+            continue
+        filtered.append(model_id)
+
+    def _priority_rank(name: str) -> tuple[int, str]:
+        lowered = name.lower()
+        for idx, token in enumerate(_GROQ_TEXT_LIVE_DISCOVERY_PRIORITY):
+            if token in lowered:
+                return (idx, name)
+        return (len(_GROQ_TEXT_LIVE_DISCOVERY_PRIORITY), name)
+
+    filtered.sort(key=_priority_rank)
+    return filtered
+
+
 def _call_openai_compatible_with_fallback(
     *,
     provider: str,
@@ -1617,8 +1745,7 @@ def _call_openai_compatible(
     )
     if resp.status_code >= 400:
         detail = _extract_provider_error_detail(resp)
-        suffix = f": {detail}" if detail else ""
-        msg = f"Provedor de IA retornou erro ({resp.status_code}){suffix}."
+        msg = _format_provider_http_error("Provedor de IA", resp.status_code, detail)
         if resp.status_code == 429 or "rate limit" in (detail or "").lower():
             retry_after = _parse_retry_after_seconds(resp, detail)
             raise NfceRateLimitError(msg, retry_after=retry_after)

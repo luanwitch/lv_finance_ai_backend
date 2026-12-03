@@ -371,4 +371,207 @@ class VoiceAndAgentToolsTests(TestCase):
         self.assertEqual(top_cat["category"], "alimentacao")
         self.assertEqual(top_cat["delta_expense"], "140.00")
 
+    @override_settings(
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_voice_key",
+        GROQ_TEXT_MODEL="",
+        AI_MODEL="llama-3.3-70b-versatile",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+    )
+    @patch("transactions.voice_service.requests.post")
+    def test_parse_voice_groq_ignores_retired_model_and_falls_back_on_404_to_next_candidate(
+        self, mock_post
+    ):
+        groq_404 = MagicMock()
+        groq_404.status_code = 404
+        groq_404.json.return_value = {
+            "error": {
+                "message": "The model openai/gpt-oss-120b does not exist or you do not have access to it."
+            }
+        }
+
+        groq_ok = MagicMock()
+        groq_ok.status_code = 200
+        groq_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"transcript":"Paguei 42 reais no Uber no Pix","transactions":['
+                            '{"type":"expense","amount":42,"description":"Uber",'
+                            '"category":"transporte","date":"2026-12-02","payment_method":"Pix","confidence":"high"}'
+                            "]}"
+                        )
+                    }
+                }
+            ]
+        }
+        mock_post.side_effect = [groq_404, groq_ok]
+
+        res = self.client.post(
+            self.voice_url,
+            {"text": "Paguei 42 reais no Uber no Pix"},
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["amount"], "42.00")
+        self.assertEqual(res.data["description"], "Uber")
+        self.assertEqual(mock_post.call_count, 2)
+        first_model = mock_post.call_args_list[0].kwargs["json"]["model"]
+        second_model = mock_post.call_args_list[1].kwargs["json"]["model"]
+        self.assertNotEqual(first_model, "llama-3.3-70b-versatile")
+        self.assertEqual(first_model, "openai/gpt-oss-120b")
+        self.assertEqual(second_model, "openai/gpt-oss-20b")
+
+    @override_settings(
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_voice_key",
+        GROQ_TEXT_MODEL="",
+        AI_MODEL="",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+    )
+    @patch("transactions.voice_service.requests.get")
+    @patch("transactions.voice_service.requests.post")
+    def test_parse_voice_groq_audio_404_discovers_live_model_without_retranscribing_whisper(
+        self, mock_post, mock_get
+    ):
+        whisper_ok = MagicMock()
+        whisper_ok.status_code = 200
+        whisper_ok.json.return_value = {"text": "Almoço de 65 reais no débito"}
+
+        groq_404 = MagicMock()
+        groq_404.status_code = 404
+        groq_404.json.return_value = {"error": {"message": "The model does not exist."}}
+
+        models_resp = MagicMock()
+        models_resp.status_code = 200
+        models_resp.json.return_value = {
+            "data": [
+                {"id": "whisper-large-v3"},
+                {"id": "llama-3.3-70b-versatile"},
+                {"id": "qwen/qwen3-32b"},
+            ]
+        }
+        mock_get.return_value = models_resp
+
+        discovered_ok = MagicMock()
+        discovered_ok.status_code = 200
+        discovered_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"transcript":"Almoço de 65 reais no débito","transactions":['
+                            '{"type":"expense","amount":65,"description":"Almoço",'
+                            '"category":"alimentacao","date":"2026-12-02","payment_method":"Cartão de Débito","confidence":"high"}'
+                            "]}"
+                        )
+                    }
+                }
+            ]
+        }
+
+        # 1 chamada Whisper + 5 candidatos estáticos Groq em 404 + 1 modelo ativo descoberto via /models
+        mock_post.side_effect = [
+            whisper_ok,
+            groq_404,
+            groq_404,
+            groq_404,
+            groq_404,
+            groq_404,
+            discovered_ok,
+        ]
+
+        audio_file = SimpleUploadedFile("lunch.webm", b"webm-audio-bytes", content_type="audio/webm")
+        res = self.client.post(self.voice_url, {"audio": audio_file}, format="multipart")
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["amount"], "65.00")
+        self.assertEqual(res.data["payment_method"], "Cartão de Débito")
+        whisper_calls = [
+            c for c in mock_post.call_args_list if "audio/transcriptions" in c.args[0]
+        ]
+        self.assertEqual(len(whisper_calls), 1)
+        self.assertEqual(mock_post.call_args_list[-1].kwargs["json"]["model"], "qwen/qwen3-32b")
+
+    @override_settings(
+        AI_PROVIDER="groq",
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_voice_key",
+        GROQ_TEXT_MODEL="",
+        AI_MODEL="",
+        OPENROUTER_API_KEY="sk-or-test-key",
+        OPENAI_API_KEY="",
+    )
+    @patch("transactions.voice_service.requests.get")
+    @patch("transactions.voice_service.requests.post")
+    def test_parse_voice_groq_all_404_falls_back_to_openrouter(self, mock_post, mock_get):
+        groq_404 = MagicMock()
+        groq_404.status_code = 404
+        groq_404.json.return_value = {"error": {"message": "The model does not exist."}}
+
+        models_resp = MagicMock()
+        models_resp.status_code = 200
+        models_resp.json.return_value = {"data": []}
+        mock_get.return_value = models_resp
+
+        openrouter_ok = MagicMock()
+        openrouter_ok.status_code = 200
+        openrouter_ok.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '{"transcript":"Gastei 29 no café","transactions":['
+                            '{"type":"expense","amount":29,"description":"Café",'
+                            '"category":"alimentacao","date":"2026-12-02","payment_method":"Pix","confidence":"high"}'
+                            "]}"
+                        )
+                    }
+                }
+            ]
+        }
+
+        mock_post.side_effect = [groq_404, groq_404, groq_404, groq_404, groq_404, openrouter_ok]
+
+        res = self.client.post(self.voice_url, {"text": "Gastei 29 no café"}, format="json")
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["amount"], "29.00")
+        self.assertIn("openrouter.ai/api/v1/chat/completions", mock_post.call_args_list[-1].args[0])
+
+    @override_settings(
+        GEMINI_API_KEY="",
+        GROQ_API_KEY="gsk_voice_key",
+        OPENROUTER_API_KEY="",
+        OPENAI_API_KEY="",
+    )
+    @patch("transactions.voice_service.requests.get")
+    @patch("transactions.voice_service.requests.post")
+    def test_parse_voice_error_detail_avoids_double_period_when_all_models_fail(
+        self, mock_post, mock_get
+    ):
+        groq_404 = MagicMock()
+        groq_404.status_code = 404
+        groq_404.json.return_value = {
+            "error": {
+                "message": "The model example-model does not exist or you do not have access to it."
+            }
+        }
+        mock_post.return_value = groq_404
+
+        models_resp = MagicMock()
+        models_resp.status_code = 200
+        models_resp.json.return_value = {"data": []}
+        mock_get.return_value = models_resp
+
+        res = self.client.post(self.voice_url, {"text": "Gastei 10 no pão"}, format="json")
+
+        self.assertEqual(res.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
+        self.assertIn("Groq retornou erro (404):", res.data["detail"])
+        self.assertFalse(res.data["detail"].endswith(".."))
+
 
