@@ -13,7 +13,7 @@ from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.throttling import UserRateThrottle
 from rest_framework.views import APIView
 
 from gamification.services import (
@@ -603,13 +603,24 @@ class TransactionViewSet(viewsets.ModelViewSet):
         )
 
 
+class ReceiptImportBurstThrottle(UserRateThrottle):
+    """Permite lotes de 30-60+ comprovantes sem bloqueio, evitando rajadas abusivas."""
+
+    scope = "receipt_import_burst"
+
+
+class ReceiptImportHourlyThrottle(UserRateThrottle):
+    """Teto horário amplo para múltiplos lotes autenticados de comprovantes."""
+
+    scope = "receipt_import"
+
+
 class NfceExtractAPIView(APIView):
     """Extrai dados fiscais (total, tributos IBPT, emitente e itens) de URL SEFAZ, texto ou imagem."""
 
     permission_classes = [IsAuthenticated]
     parser_classes = [JSONParser, MultiPartParser, FormParser]
-    throttle_classes = [ScopedRateThrottle]
-    throttle_scope = "receipt_import"
+    throttle_classes = [ReceiptImportBurstThrottle, ReceiptImportHourlyThrottle]
 
     def post(self, request):
         serializer = NfceExtractSerializer(
@@ -691,6 +702,7 @@ class NfceImportAPIView(APIView):
 
     permission_classes = [IsAuthenticated]
     parser_classes = [JSONParser, MultiPartParser, FormParser]
+    throttle_classes = [ReceiptImportBurstThrottle, ReceiptImportHourlyThrottle]
 
     def post(self, request):
         payload = (
@@ -861,8 +873,7 @@ class ImportReceiptAPIView(APIView):
 
     permission_classes = [IsAuthenticated]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
-    throttle_classes = [ScopedRateThrottle]
-    throttle_scope = "receipt_import"
+    throttle_classes = [ReceiptImportBurstThrottle, ReceiptImportHourlyThrottle]
 
     def post(self, request):
         serializer = ImportReceiptSerializer(
@@ -1173,8 +1184,7 @@ class ParseVoiceTransactionAPIView(APIView):
 
     permission_classes = [IsAuthenticated]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
-    throttle_classes = [ScopedRateThrottle]
-    throttle_scope = "receipt_import"
+    throttle_classes = [ReceiptImportBurstThrottle, ReceiptImportHourlyThrottle]
 
     def post(self, request):
         serializer = VoiceParseSerializer(

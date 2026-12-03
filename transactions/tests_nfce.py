@@ -2202,6 +2202,54 @@ class NfceApiTests(TestCase):
         self.assertEqual(res_csv.data["items"][1]["amount"], "250.50")
         self.assertEqual(res_csv.data["items"][1]["type"], "income")
 
+    @patch("transactions.views._extract_receipt_payload_from_prepared")
+    def test_authenticated_batch_import_of_65_receipts_succeeds_without_throttling(
+        self, mock_extract
+    ):
+        """Garante que lote de 65 comprovantes autenticados não estoura o antigo limite 60/hour."""
+        cache.clear()
+        mock_extract.side_effect = [
+            {
+                "type": "expense",
+                "valor_total": Decimal("10.00") + Decimal(idx),
+                "tributo_federal": Decimal("0.00"),
+                "tributo_estadual": Decimal("0.00"),
+                "tributo_municipal": Decimal("0.00"),
+                "tributo_total": Decimal("0.00"),
+                "emitente_nome": f"LOJA LOTE {idx}",
+                "emitente_cnpj": "",
+                "data_emissao": None,
+                "date": "2026-12-02",
+                "chave_acesso": None,
+                "pix_e2e_id": None,
+                "forma_pagamento": "Pix",
+                "itens": [],
+                "nfce_url": "",
+                "category": "outros",
+                "source": "ai_text",
+                "confidence": "high",
+            }
+            for idx in range(65)
+        ]
+
+        for idx in range(65):
+            res = self.client.post(
+                self.import_receipt_url,
+                {
+                    "text": f"CUPOM LOTE NUMERO {idx}",
+                    "auto_save": "true",
+                    "receipt_hash": f"batchhash{idx:056d}"[:64],
+                },
+                format="json",
+            )
+            self.assertEqual(
+                res.status_code,
+                status.HTTP_201_CREATED,
+                msg=f"Item {idx} falhou com {res.status_code}: {getattr(res, 'data', '')}",
+            )
+
+        self.assertEqual(Transaction.objects.filter(user=self.user).count(), 65)
+
 
 
 

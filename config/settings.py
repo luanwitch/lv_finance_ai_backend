@@ -209,6 +209,10 @@ CORS_ALLOW_METHODS = [
     "PUT",
 ]
 
+CORS_EXPOSE_HEADERS = [
+    "Retry-After",
+]
+
 CSRF_TRUSTED_ORIGINS = [
     o.strip()
     for o in os.getenv(
@@ -286,7 +290,8 @@ REST_FRAMEWORK = {
         "resend_verification": "5/hour",
         "password_reset": "5/hour",
         "ai_chat": "20/minute",
-        "receipt_import": "60/hour",
+        "receipt_import_burst": os.getenv("RECEIPT_IMPORT_BURST_RATE", "90/minute"),
+        "receipt_import": os.getenv("RECEIPT_IMPORT_THROTTLE_RATE", "360/hour"),
     },
     "EXCEPTION_HANDLER": "config.exceptions.custom_exception_handler",
 }
